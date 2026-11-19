@@ -6,38 +6,6 @@ declare module 'bncode' {
   export class Stream extends Duplex {}
 }
 
-declare module 'buffers' {
-  interface BuffersInstance {
-    push(...buffers: Buffer[]): number;
-    toBuffer(): Buffer;
-  }
-  function Buffers(bufs?: Buffer[]): BuffersInstance;
-  export = Buffers;
-}
-
-declare module 'memorystream' {
-  import { Duplex } from 'node:stream';
-
-  class MemoryStream extends Duplex {
-    readable: boolean;
-  }
-  export = MemoryStream;
-}
-
-declare module 'ordered-emitter' {
-  import { EventEmitter } from 'node:events';
-
-  class OrderedEmitter extends EventEmitter {}
-  export = OrderedEmitter;
-}
-
-declare module 'async' {
-  export function parallel(
-    tasks: Array<(callback: (err?: Error | null) => void) => void>,
-    callback: (err?: Error | null) => void,
-  ): void;
-}
-
 declare module 'chai' {
   interface Assertion {
     to: Assertion;

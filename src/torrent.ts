@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { PassThrough } from 'node:stream';
 import * as b from 'bncode';
-import MemoryStream from 'memorystream';
 
 import Hasher, { type FileEntry, type HasherOptions } from './hasher';
 import { buffersMatch } from './util';
@@ -52,20 +52,10 @@ export default class Torrent {
   /**
    * Creates a readable stream that emits raw torrent data.
    */
-  createReadStream(): MemoryStream {
-    const memStream = new MemoryStream();
-    memStream.readable = true;
-
-    // Bencode data and emit it from readstream.
-    const data = b.encode(this.metadata);
-
-    process.nextTick(() => {
-      memStream.write(data, () => {
-        memStream.emit('end');
-      });
-    });
-
-    return memStream;
+  createReadStream(): PassThrough {
+    const stream = new PassThrough();
+    stream.end(b.encode(this.metadata));
+    return stream;
   }
 
   /**

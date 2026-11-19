@@ -2,8 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
 import * as b from 'bncode';
-import Buffers from 'buffers';
-import OrderedEmitter from 'ordered-emitter';
 
 import Hasher, {
   type HasherOptions,
@@ -149,8 +147,9 @@ export function make(
 
   // Start hashing files.
   const hasher = new Hasher(dir, fileList, pieceLength, hashOptions);
-  const order = new OrderedEmitter();
-  const buf = Buffers();
+  const pieces: Buffer[] = [];
+  const pendingHashes = new Map<number, Buffer>();
+  let nextPiece = 0;
   const info = {} as TorrentInfo;
   let data: Buffer;
   let piecesLength: number;
@@ -292,14 +291,14 @@ export function make(
   hasher.on('end', () => {
     if (hasher.unknownLengths) {
       populateInfo();
-      info.pieces = buf.toBuffer();
+      info.pieces = Buffer.concat(pieces);
       data = Buffer.from(b.encode(metadata), 'binary');
       hasher.emit('data', data);
       done(null, new Torrent(metadata));
       return;
     }
 
-    info.pieces = buf.toBuffer();
+    info.pieces = Buffer.concat(pieces);
 
     // Note that listeners to this `data` event will be called before
     // listeners to the `end` event since its emitted inside this listener.
@@ -307,16 +306,16 @@ export function make(
     done(null, new Torrent(metadata));
   });
 
-  // listen for hash events
+  // Emit piece hashes in piece index order.
   hasher.on('hash', (index: number, hash: Buffer) => {
-    order.emit('hash', { order: index, hash });
-  });
-
-  // Emit hash events to memStream in correct order.
-  order.on('hash', (obj: { order: number; hash: Buffer }) => {
-    buf.push(obj.hash);
-    if (!hasher.unknownLengths) {
-      hasher.emit('data', obj.hash);
+    pendingHashes.set(index, hash);
+    while (pendingHashes.has(nextPiece)) {
+      const nextHash = pendingHashes.get(nextPiece) as Buffer;
+      pendingHashes.delete(nextPiece++);
+      pieces.push(nextHash);
+      if (!hasher.unknownLengths) {
+        hasher.emit('data', nextHash);
+      }
     }
   });
 

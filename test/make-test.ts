@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -939,6 +940,46 @@ describe('Make', () => {
           expect(calls).to.equal(1);
           done();
         });
+      });
+    });
+
+    it('Emits piece hashes in order when pieces finish out of order', (done) => {
+      const buf0 = Buffer.alloc(16384, 1);
+      const buf1 = Buffer.alloc(16384, 2);
+      const s0 = new PassThrough();
+      const s1 = new PassThrough();
+      const hashedOrder: number[] = [];
+
+      const hasher = nt.make(
+        tracker,
+        [
+          { stream: s0, path: 'a.bin', length: buf0.length },
+          { stream: s1, path: 'b.bin', length: buf1.length },
+        ],
+        { pieceLength: 14 },
+      );
+
+      hasher.on('hash', (index: number) => {
+        hashedOrder.push(index);
+        if (index === 1) {
+          s0.end(buf0);
+        }
+      });
+
+      hasher.on('ready', () => {
+        s1.end(buf1);
+      });
+
+      const expectedPieces = Buffer.concat([
+        crypto.createHash('sha1').update(buf0).digest(),
+        crypto.createHash('sha1').update(buf1).digest(),
+      ]);
+
+      nt.read(hasher, (err, torrent) => {
+        expect(err).to.be.null;
+        expect(hashedOrder).to.deep.equal([1, 0]);
+        expect(torrent?.metadata.info.pieces).to.deep.equal(expectedPieces);
+        done();
       });
     });
   });

@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import { type Readable, Stream } from 'node:stream';
-import { parallel } from 'async';
 import StreamSpeed from 'streamspeed';
 
 import queue, { type Queue } from './queue';
@@ -900,11 +899,18 @@ export default class Hasher extends Stream {
     callback: (err?: Error | null) => void,
   ): void {
     // Read all file stats in parallel.
-    parallel(
-      list.map((file) => {
-        return this._getFileStat.bind(this, statQueue, file);
-      }),
-      callback,
+    Promise.all(
+      list.map(
+        (file) =>
+          new Promise<void>((resolve, reject) => {
+            this._getFileStat(statQueue, file, (err) =>
+              err ? reject(err) : resolve(),
+            );
+          }),
+      ),
+    ).then(
+      () => callback(null),
+      (err: Error) => callback(err),
     );
   }
 
