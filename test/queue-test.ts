@@ -1,119 +1,80 @@
 import { expect } from 'chai';
-import queue from '../src/queue';
+import Queue from '../src/queue';
 
 describe('Queue', () => {
-  it('Processes tasks with numeric concurrency', (done) => {
+  it('Processes tasks with numeric concurrency', async () => {
     const results: number[] = [];
-    const q = queue<number>((task, cb) => {
+    let maxRunning = 0;
+
+    const q = new Queue<number, number>(async (task) => {
+      maxRunning = Math.max(maxRunning, q.running());
+      await new Promise((resolve) => setTimeout(resolve, 10));
       results.push(task);
-      setTimeout(cb, 10);
+      return task * 2;
     }, 2);
 
-    expect(q.concurrency).to.be.a('function');
+    expect(q.concurrency).to.equal(2);
     expect(q.length()).to.equal(0);
     expect(q.running()).to.equal(0);
+    await q.drain();
 
-    q.push(1);
-    q.push(2);
-    q.push(3);
+    const promises = [q.push(1), q.push(2), q.push(3)];
+    expect(q.running()).to.equal(2);
+    expect(q.length()).to.equal(1);
 
-    q.drain = () => {
-      expect(results).to.deep.equal([1, 2, 3]);
-      expect(q.length()).to.equal(0);
-      expect(q.running()).to.equal(0);
-      done();
-    };
+    const drainPromise = q.drain();
+    const values = await Promise.all(promises);
+    await drainPromise;
+
+    expect(maxRunning).to.equal(2);
+    expect(results).to.deep.equal([1, 2, 3]);
+    expect(values).to.deep.equal([2, 4, 6]);
+    expect(q.length()).to.equal(0);
+    expect(q.running()).to.equal(0);
   });
 
-  it('Supports custom function concurrency and saturated/empty events', (done) => {
-    let saturatedCalled = false;
-    let emptyCalled = false;
-    let customConcurrencyChecked = false;
-
-    const concurrencyFn = (
-      workers: number,
-      _task?: string | null,
-      length?: number,
-    ) => {
-      customConcurrencyChecked = true;
-      return length ? length >= 2 : workers < 1;
-    };
-
-    const q = queue<string>((_task, cb) => {
-      setTimeout(cb, 20);
-    }, concurrencyFn);
-
-    expect(q.concurrency).to.equal(concurrencyFn);
-
-    q.saturated = () => {
-      saturatedCalled = true;
-    };
-
-    q.empty = () => {
-      emptyCalled = true;
-    };
-
-    q.push('a');
-    q.push('b');
-
-    expect(saturatedCalled).to.be.true;
-
-    q.drain = () => {
-      expect(emptyCalled).to.be.true;
-      expect(customConcurrencyChecked).to.be.true;
-      done();
-    };
-  });
-
-  it('Unshifts task if concurrency check fails during process', (done) => {
-    let allowed = false;
-    const processed: string[] = [];
-
-    const q = queue<string>((task, cb) => {
-      processed.push(task);
-      cb();
+  it('Rejects push promise when worker throws', async () => {
+    const q = new Queue<number, number>(async (task) => {
+      if (task < 0) throw new Error('negative');
+      return task;
     }, 1);
 
-    // Override concurrency to simulate rejection on first try
-    q.concurrency = () => allowed;
+    let caught: Error | null = null;
+    try {
+      await q.push(-1);
+    } catch (err) {
+      caught = err as Error;
+    }
 
-    q.push('task1');
-
-    setTimeout(() => {
-      expect(processed).to.deep.equal([]);
-      expect(q.length()).to.equal(1);
-      allowed = true;
-      q.process();
-    }, 15);
-
-    q.drain = () => {
-      expect(processed).to.deep.equal(['task1']);
-      done();
-    };
+    expect(caught).to.be.an('error');
+    expect(caught?.message).to.equal('negative');
+    expect(await q.push(5)).to.equal(5);
   });
 
-  it('Calls task callback with worker arguments', (done) => {
-    const q = queue<number, number>((task, cb) => {
-      cb(null, task * 2);
+  it('Allows updating concurrency dynamically', async () => {
+    const started: number[] = [];
+    const resolvers: Array<() => void> = [];
+
+    const q = new Queue<number>(async (task) => {
+      started.push(task);
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      });
     }, 1);
 
-    q.push(5, (err, res) => {
-      expect(err).to.be.null;
-      expect(res).to.equal(10);
-      done();
-    });
-  });
+    const p1 = q.push(1);
+    const p2 = q.push(2);
+    expect(q.running()).to.equal(1);
+    expect(q.length()).to.equal(1);
 
-  it('Allows updating concurrency dynamically', () => {
-    const q = queue<null>(() => {}, 1);
-    (q as unknown as { concurrency: number }).concurrency = 4;
-    expect(q.concurrency(2, null, 0)).to.be.true;
-    expect(q.concurrency(4, null, 0)).to.be.false;
-    expect(q.concurrency(0, null, 4)).to.be.true;
-    expect(q.concurrency(0, null, 3)).to.be.false;
+    q.concurrency = 2;
+    expect(q.concurrency).to.equal(2);
+    expect(q.running()).to.equal(2);
+    expect(q.length()).to.equal(0);
 
-    const customFn = (w: number) => w < 10;
-    q.concurrency = customFn;
-    expect(q.concurrency).to.equal(customFn);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(started).to.deep.equal([1, 2]);
+    for (const resolve of resolvers) resolve();
+    await Promise.all([p1, p2]);
   });
 });

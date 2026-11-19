@@ -117,14 +117,14 @@ describe('Hasher', () => {
     const hasher = new Hasher(folder, ['click.jpg']);
 
     // Mock _getFilesStats to inject paths of different lengths
-    hasher._getFilesStats = (_queue, _list, callback) => {
+    hasher._getFilesStats = async () => {
       hasher.files = [
         { path: ['b'], length: 1 },
         { path: ['sub', 'file.txt'], length: 10 },
         { path: ['a'], length: 1 },
         { path: ['sub'], length: 5 },
       ];
-      callback(new Error('stop'));
+      throw new Error('stop');
     };
 
     hasher.on('error', (err) => {
@@ -169,38 +169,27 @@ describe('Hasher', () => {
   });
 
   it('Handles error in _getFileStat when readdir fails', (done) => {
-    const origReaddir = fs.readdir;
-    (
-      fs as unknown as {
-        readdir: (_p: string, cb: (err: Error) => void) => void;
-      }
-    ).readdir = (_p, cb) => {
-      cb(new Error('Simulated readdir error'));
+    const origReaddir = fs.promises.readdir;
+    fs.promises.readdir = async () => {
+      throw new Error('Simulated readdir error');
     };
     const hasher = new Hasher(folder, ['.']);
     hasher.on('error', (err) => {
-      (fs as unknown as { readdir: typeof fs.readdir }).readdir = origReaddir;
+      fs.promises.readdir = origReaddir;
       expect(err.message).to.equal('Simulated readdir error');
       done();
     });
   });
 
   it('Ignores items that are neither file nor directory', (done) => {
-    const origStat = fs.stat;
-    (
-      fs as unknown as {
-        stat: (
-          _p: string,
-          cb: (err: null, stat: Record<string, () => boolean>) => void,
-        ) => void;
-      }
-    ).stat = (_p, cb) => {
-      (fs as unknown as { stat: typeof fs.stat }).stat = origStat;
-      cb(null, {
+    const origStat = fs.promises.stat;
+    fs.promises.stat = (async () => {
+      fs.promises.stat = origStat;
+      return {
         isDirectory: () => false,
         isFile: () => false,
-      });
-    };
+      };
+    }) as unknown as typeof fs.promises.stat;
     const hasher = new Hasher(folder, ['special']);
     hasher.on('ready', () => {
       expect(hasher.files.length).to.equal(0);
@@ -408,14 +397,10 @@ describe('Hasher', () => {
   });
 
   it('Falls back to unknown length when stat fails', (done) => {
-    const originalStat = fs.stat;
-    (
-      fs as unknown as {
-        stat: (_p: unknown, cb: (err: Error) => void) => void;
-      }
-    ).stat = (_p, cb) => {
-      (fs as unknown as { stat: typeof fs.stat }).stat = originalStat;
-      cb(new Error('stat boom'));
+    const originalStat = fs.promises.stat;
+    fs.promises.stat = async () => {
+      fs.promises.stat = originalStat;
+      throw new Error('stat boom');
     };
     const rs = fs.createReadStream(path.join(folder, 'click.jpg'));
     const hasher = new Hasher(folder, [rs]);
@@ -424,24 +409,17 @@ describe('Hasher', () => {
     });
     hasher.on('end', done);
     hasher.on('error', (err) => {
-      (fs as unknown as { stat: typeof fs.stat }).stat = originalStat;
+      fs.promises.stat = originalStat;
       done(err);
     });
   });
 
   it('Falls back to unknown length when stat is not a file', (done) => {
-    const originalStat = fs.stat;
-    (
-      fs as unknown as {
-        stat: (
-          _p: unknown,
-          cb: (err: null, stat: { isFile: () => boolean }) => void,
-        ) => void;
-      }
-    ).stat = (_p, cb) => {
-      (fs as unknown as { stat: typeof fs.stat }).stat = originalStat;
-      cb(null, { isFile: () => false });
-    };
+    const originalStat = fs.promises.stat;
+    fs.promises.stat = (async () => {
+      fs.promises.stat = originalStat;
+      return { isFile: () => false };
+    }) as unknown as typeof fs.promises.stat;
     const rs = fs.createReadStream(path.join(folder, 'click.jpg'));
     const hasher = new Hasher(folder, [rs]);
     hasher.on('ready', () => {
@@ -449,7 +427,7 @@ describe('Hasher', () => {
     });
     hasher.on('end', done);
     hasher.on('error', (err) => {
-      (fs as unknown as { stat: typeof fs.stat }).stat = originalStat;
+      fs.promises.stat = originalStat;
       done(err);
     });
   });

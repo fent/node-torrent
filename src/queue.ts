@@ -1,85 +1,77 @@
-export type ConcurrencyFn<T> = (
-  workers: number,
-  task?: T | null,
-  length?: number,
-) => boolean;
+export type WorkerFn<T, R = void> = (data: T) => Promise<R> | R;
 
-export type WorkerCallback<R = unknown> = (err?: Error | null, res?: R) => void;
-export type WorkerFn<T, R = unknown> = (
-  data: T,
-  callback: WorkerCallback<R>,
-) => void;
-
-export interface Queue<T, R = unknown> {
-  saturated: (() => void) | null;
-  empty: (() => void) | null;
-  drain: (() => void) | null;
-  push(data: T, callback?: WorkerCallback<R>): void;
-  process(): void;
-  length(): number;
-  running(): number;
-  concurrency: ConcurrencyFn<T>;
+interface Task<T, R> {
+  data: T;
+  resolve: (value: R) => void;
+  reject: (err: unknown) => void;
 }
 
 /**
- * Creates a queue
+ * A concurrency-limited async queue.
  */
-const createQueue = <T, R = unknown>(
-  worker: WorkerFn<T, R>,
-  initialConcurrency: number | ConcurrencyFn<T>,
-): Queue<T, R> => {
-  let workers = 0;
-  let concurrency: ConcurrencyFn<T>;
-  const tasks: Array<{ data: T; callback?: WorkerCallback<R> }> = [];
+export default class Queue<T, R = void> {
+  private _worker: WorkerFn<T, R>;
+  private _concurrency: number;
+  private _workers = 0;
+  private _tasks: Array<Task<T, R>> = [];
+  private _drainWaiters: Array<() => void> = [];
 
-  const q = {
-    saturated: null as (() => void) | null,
-    empty: null as (() => void) | null,
-    drain: null as (() => void) | null,
-    push(data: T, callback?: WorkerCallback<R>) {
-      const length = tasks.push({ data, callback });
-      if (q.saturated && concurrency(workers, null, length)) {
-        q.saturated();
-      }
-      process.nextTick(q.process);
-    },
-    process() {
-      const task = tasks.shift();
-      if (!task) return;
-      if (q.concurrency(workers, task.data)) {
-        if (q.empty && tasks.length === 0) q.empty();
-        workers++;
-        worker(task.data, (err?: Error | null, res?: R) => {
-          workers--;
-          if (task.callback) task.callback(err, res);
-          if (q.drain && tasks.length + workers === 0) {
-            q.drain();
-          } else {
-            q.process();
+  constructor(worker: WorkerFn<T, R>, concurrency: number) {
+    this._worker = worker;
+    this._concurrency = concurrency;
+  }
+
+  get concurrency(): number {
+    return this._concurrency;
+  }
+
+  set concurrency(c: number) {
+    this._concurrency = c;
+    this._processNext();
+  }
+
+  push(data: T): Promise<R> {
+    return new Promise<R>((resolve, reject) => {
+      this._tasks.push({ data, resolve, reject });
+      this._processNext();
+    });
+  }
+
+  drain(): Promise<void> {
+    if (this._tasks.length === 0 && this._workers === 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this._drainWaiters.push(resolve);
+    });
+  }
+
+  length(): number {
+    return this._tasks.length;
+  }
+
+  running(): number {
+    return this._workers;
+  }
+
+  private _processNext(): void {
+    while (this._workers < this._concurrency) {
+      const task = this._tasks.shift();
+      if (!task) break;
+      this._workers++;
+      Promise.resolve()
+        .then(() => this._worker(task.data))
+        .then(task.resolve, task.reject)
+        .finally(() => {
+          this._workers--;
+          if (this._tasks.length > 0) {
+            this._processNext();
+          } else if (this._workers === 0) {
+            const waiters = this._drainWaiters;
+            this._drainWaiters = [];
+            for (const resolve of waiters) resolve();
           }
         });
-      } else {
-        tasks.unshift(task);
-      }
-    },
-    length: () => tasks.length,
-    running: () => workers,
-    get concurrency(): ConcurrencyFn<T> {
-      return concurrency;
-    },
-    set concurrency(c: number | ConcurrencyFn<T>) {
-      if (typeof c !== 'function') {
-        concurrency = (w: number, _task?: T | null, length?: number) => {
-          return length ? length === c : w < c;
-        };
-      } else {
-        concurrency = c;
-      }
-    },
-  };
-
-  q.concurrency = initialConcurrency;
-  return q;
-};
-
-export default createQueue;
+    }
+  }
+}
