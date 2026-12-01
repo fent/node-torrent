@@ -544,4 +544,156 @@ describe('Hasher', () => {
     });
     pt.end(Buffer.alloc(4));
   });
+
+  it('Hashes known-length prefix in parallel before an unknown-length stream', (done) => {
+    const s1 = new stream.PassThrough();
+    const s2 = new stream.PassThrough();
+    const tail = new stream.PassThrough();
+    const buf1 = Buffer.alloc(20000, 1);
+    const buf2 = Buffer.alloc(10000, 2);
+    const bufTail = Buffer.alloc(5000, 3);
+    const hashes = new Map<number, Buffer>();
+    let s2ReadBeforeS1Ended = false;
+
+    const hasher = new Hasher(
+      folder,
+      [
+        { stream: s1, path: 'a.bin', length: buf1.length },
+        { stream: s2, path: 'b.bin', length: buf2.length },
+        { stream: tail, path: 'c.bin' },
+      ],
+      16384,
+    );
+
+    s2.on('resume', () => {
+      s2ReadBeforeS1Ended = true;
+    });
+
+    hasher.on('hash', (index: number, hash: Buffer) => {
+      hashes.set(index, hash);
+    });
+
+    hasher.on('ready', () => {
+      // End s2 before s1 to prove parallel prefix reading.
+      s2.end(buf2);
+      process.nextTick(() => {
+        s1.end(buf1);
+        tail.end(bufTail);
+      });
+    });
+
+    hasher.on('end', () => {
+      expect(s2ReadBeforeS1Ended).to.be.true;
+      expect(hasher.pieces).to.equal(3);
+      expect(hasher.files).to.deep.equal([
+        { length: buf1.length, path: ['a.bin'] },
+        { length: buf2.length, path: ['b.bin'] },
+        { length: bufTail.length, path: ['c.bin'] },
+      ]);
+      const all = Buffer.concat([buf1, buf2, bufTail]);
+      const crypto = require('node:crypto');
+      for (let i = 0; i < 3; i++) {
+        const expected = crypto
+          .createHash('sha1')
+          .update(all.subarray(i * 16384, (i + 1) * 16384))
+          .digest();
+        expect(hashes.get(i)).to.deep.equal(expected);
+      }
+      done();
+    });
+    hasher.on('error', done);
+  });
+
+  it('Handles exact piece boundary between parallel prefix and unknown tail', (done) => {
+    const s1 = new stream.PassThrough();
+    const s2 = new stream.PassThrough();
+    const tail = new stream.PassThrough();
+    const hasher = new Hasher(
+      folder,
+      [
+        { stream: s1, path: 'a.bin', length: 8192 },
+        { stream: s2, path: 'b.bin', length: 8192 },
+        { stream: tail, path: 'c.bin' },
+      ],
+      16384,
+    );
+
+    hasher.on('end', () => {
+      expect(hasher.pieces).to.equal(2);
+      expect(hasher.lastPieceLength).to.equal(100);
+      done();
+    });
+    hasher.on('error', done);
+    s1.end(Buffer.alloc(8192, 4));
+    s2.end(Buffer.alloc(8192, 5));
+    tail.end(Buffer.alloc(100, 6));
+  });
+
+  it('Stops on error or length mismatch in parallel prefix', (done) => {
+    const cases: Array<{
+      name: string;
+      run: (
+        s1: stream.PassThrough,
+        s2: stream.PassThrough,
+        s3: stream.PassThrough,
+      ) => void;
+      match: string;
+    }> = [
+      {
+        name: 'too long',
+        run: (s1, s2, s3) => {
+          s1.write(Buffer.alloc(20));
+          s2.write(Buffer.alloc(5));
+          s3.end(Buffer.alloc(10));
+        },
+        match: 'received more',
+      },
+      {
+        name: 'too short',
+        run: (s1, s2, s3) => {
+          s1.end(Buffer.alloc(5));
+          s2.end(Buffer.alloc(10));
+          s3.end(Buffer.alloc(10));
+        },
+        match: 'expected 10 bytes but received 5',
+      },
+      {
+        name: 'stream error',
+        run: (s1, s2, s3) => {
+          s1.emit('error', new Error('prefix boom'));
+          s2.write(Buffer.alloc(1));
+          s3.end(Buffer.alloc(10));
+        },
+        match: 'prefix boom',
+      },
+    ];
+
+    let remaining = cases.length;
+    for (const tc of cases) {
+      const s1 = new stream.PassThrough();
+      const s2 = new stream.PassThrough();
+      const s3 = new stream.PassThrough();
+      const tail = new stream.PassThrough();
+      const hasher = new Hasher(
+        folder,
+        [
+          { stream: s1, path: 'a.bin', length: 10 },
+          { stream: s2, path: 'b.bin', length: 10 },
+          { stream: s3, path: 'c.bin', length: 10 },
+          { stream: tail, path: 'tail.bin' },
+        ],
+        16384,
+        { maxFiles: 2, stopOnErr: true },
+      );
+
+      hasher.on('ready', () => {
+        setImmediate(() => tc.run(s1, s2, s3));
+      });
+      hasher.on('error', (err) => {
+        expect(err.message).to.contain(tc.match);
+        remaining--;
+        if (remaining === 0) done();
+      });
+    }
+  });
 });

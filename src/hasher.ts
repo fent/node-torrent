@@ -762,12 +762,12 @@ export default class Hasher extends Stream {
   }
 
   /**
-   * Hashes inputs one at a time in list order.
+   * Hashes inputs when at least one stream length is unknown.
    *
-   * Used whenever any stream length is unknown: later piece offsets cannot be
-   * planned until earlier inputs have been read, so parallelism is not possible.
-   * File entries are recorded as each input finishes, which lets `make` build
-   * metadata once the whole list has been consumed.
+   * Any known-length prefix of 2+ items before the first unknown-length stream
+   * is hashed in parallel first, carrying its trailing partial piece into the
+   * sequential pass for the remaining items. File entries are recorded as each
+   * input finishes so `make` can build metadata once the whole list is read.
    */
   async _startSequential(items: ResolvedItem[]): Promise<void> {
     this.hashing = true;
@@ -779,7 +779,24 @@ export default class Hasher extends Stream {
     let bytesWritten = 0;
     let pieceIndex = 0;
 
-    for (const item of items) {
+    const firstUnknown = items.findIndex((item) => item.length === undefined);
+    let startIndex = 0;
+
+    if (firstUnknown > 1) {
+      const prefix = await this._hashKnownPrefix(
+        items.slice(0, firstUnknown),
+        pieceBuffer,
+      );
+      if (this.err || this.stopped) {
+        this.hashing = false;
+        return;
+      }
+      bytesWritten = prefix.bytesWritten;
+      pieceIndex = prefix.pieceIndex;
+      startIndex = firstUnknown;
+    }
+
+    for (const item of items.slice(startIndex)) {
       if (this.err || this.stopped) break;
 
       await new Promise<void>((resolve) => {
@@ -874,6 +891,152 @@ export default class Hasher extends Stream {
     }
     this.pieces = pieceIndex;
     this.emit('end');
+  }
+
+  /**
+   * Hashes a known-length prefix in parallel, emitting full piece hashes and
+   * copying any trailing partial piece into `pieceBuffer` for the sequential
+   * pass that follows.
+   */
+  private async _hashKnownPrefix(
+    prefix: ResolvedItem[],
+    pieceBuffer: Buffer,
+  ): Promise<{ bytesWritten: number; pieceIndex: number }> {
+    let totalSize = 0;
+    const tasks = prefix.map((item) => {
+      const length = item.length as number;
+      const piece = Math.floor(totalSize / this.pieceLength);
+      const offset = totalSize % this.pieceLength;
+      totalSize += length;
+      return { item, length, piece, offset };
+    });
+
+    const fullPieces = Math.floor(totalSize / this.pieceLength);
+    const remainder = totalSize % this.pieceLength;
+    const pieceCount = fullPieces + (remainder > 0 ? 1 : 0);
+    const pieces: Array<PieceBuffer | null> = [];
+    for (let i = 0; i < pieceCount; i++) {
+      pieces[i] = {
+        buffer: null,
+        length: this.pieceLength,
+        bytesWritten: 0,
+      };
+    }
+
+    const filesqueue = new Queue<(typeof tasks)[number]>(
+      (task) =>
+        new Promise<void>((resolve) => {
+          if (this.err || this.stopped) {
+            resolve();
+            return;
+          }
+
+          let readSoFar = 0;
+          const file = path.join(this.dir, ...task.item.path);
+          const rs =
+            'stream' in task.item
+              ? task.item.stream
+              : fs.createReadStream(task.item.filepath);
+          this.streamGroup.add(rs);
+
+          const finish = (err?: Error) => {
+            rs.removeListener('data', onData);
+            rs.removeListener('error', onError);
+            rs.removeListener('end', onEnd);
+            if (err && !this.err) this.emit('error', err);
+            resolve();
+          };
+
+          const onData = (chunk: string | Buffer) => {
+            if (this.err) {
+              rs.destroy();
+              finish();
+              return;
+            }
+            const data = chunk as Buffer;
+            if (readSoFar + data.length > task.length) {
+              rs.destroy();
+              finish(
+                new Error(
+                  `Stream length mismatch for "${file}": expected ${task.length} bytes but received more`,
+                ),
+              );
+              return;
+            }
+
+            let pieceIndex =
+              task.piece +
+              Math.floor((task.offset + readSoFar) / this.pieceLength);
+            const targetStart = (task.offset + readSoFar) % this.pieceLength;
+            let sourceWritten = this._writePiece(
+              pieces,
+              pieceIndex,
+              targetStart,
+              data,
+              0,
+              data.length,
+              file,
+              readSoFar,
+            );
+
+            while (sourceWritten < data.length) {
+              pieceIndex += 1;
+              sourceWritten += this._writePiece(
+                pieces,
+                pieceIndex,
+                0,
+                data,
+                sourceWritten,
+                data.length,
+                file,
+                readSoFar,
+              );
+            }
+
+            readSoFar += data.length;
+          };
+
+          const onError = (err: Error) => {
+            finish(err);
+          };
+
+          const onEnd = () => {
+            if (readSoFar !== task.length) {
+              finish(
+                new Error(
+                  `Stream length mismatch for "${file}": expected ${task.length} bytes but received ${readSoFar}`,
+                ),
+              );
+              return;
+            }
+            finish();
+          };
+
+          rs.on('data', onData);
+          rs.on('error', onError);
+          rs.on('end', onEnd);
+        }),
+      this.maxFiles,
+    );
+
+    await Promise.all(tasks.map((task) => filesqueue.push(task)));
+    if (this.err || this.stopped) {
+      return { bytesWritten: 0, pieceIndex: 0 };
+    }
+
+    for (const task of tasks) {
+      this.files.push({
+        length: task.length,
+        path: task.item.path,
+      });
+    }
+    this.totalSize = totalSize;
+
+    const trailing = pieces[fullPieces];
+    if (trailing?.buffer) {
+      trailing.buffer.copy(pieceBuffer, 0, 0, remainder);
+    }
+    return { bytesWritten: remainder, pieceIndex: fullPieces };
   }
 
   _writePiece(
