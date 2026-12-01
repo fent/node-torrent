@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import type { Readable, Stream } from 'node:stream';
-import { Stream as BStream } from 'bncode';
+import * as b from 'bencode';
 
 import * as schema from './schema';
 import Torrent, { type TorrentMetadata } from './torrent';
@@ -24,17 +24,28 @@ const read = (
   }
 
   const rs = typeof file === 'string' ? fs.createReadStream(file) : file;
-  const bstream = new BStream();
-  rs.pipe(bstream);
-
-  bstream.on('error', (err: Error) => {
+  const chunks: Buffer[] = [];
+  const onError = (err: Error) => {
     if ('fd' in rs && typeof rs.fd === 'number') {
       fs.close(rs.fd, () => {});
     }
     callback(err);
+  };
+
+  rs.on('data', (chunk: Buffer) => {
+    chunks.push(chunk);
   });
 
-  bstream.on('data', (result: unknown) => {
+  rs.on('error', onError);
+
+  rs.on('end', () => {
+    let result: unknown;
+    try {
+      result = b.decode(Buffer.concat(chunks));
+    } catch (err) {
+      onError(err as Error);
+      return;
+    }
     if (validate) {
       schema.validate(result, callback);
       return;

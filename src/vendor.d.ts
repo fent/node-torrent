@@ -1,9 +1,6 @@
-declare module 'bncode' {
-  import { Duplex } from 'node:stream';
-
-  export function encode(data: unknown): string;
+declare module 'bencode' {
+  export function encode(data: unknown): Buffer;
   export function decode(data: Buffer | string): unknown;
-  export class Stream extends Duplex {}
 }
 
 declare module 'chai' {

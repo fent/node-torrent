@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { PassThrough } from 'node:stream';
-import * as b from 'bncode';
+import * as b from 'bencode';
 
 import Hasher, { type FileEntry, type HasherOptions } from './hasher';
 import { buffersMatch } from './util';

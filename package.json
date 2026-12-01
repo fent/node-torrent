@@ -26,7 +26,7 @@
     "test:package": "mocha --require ts-node/register test/export-test.ts"
   },
   "dependencies": {
-    "bncode": "~0.5.2",
+    "bencode": "^2.0.3",
     "streamspeed": "~2.0.0"
   },
   "devDependencies": {

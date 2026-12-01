@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
-import * as b from 'bncode';
+import * as b from 'bencode';
 
 import Hasher, {
   type HasherOptions,
@@ -275,11 +275,9 @@ export function make(
     info.pieces = Buffer.alloc(piecesLength);
 
     // Bencode data.
-    data = Buffer.from(b.encode(metadata), 'binary');
-    const strData = data.toString();
-    const dict = `6:pieces${piecesLength}:`;
-    piecesPosition = strData.indexOf(dict) + dict.length;
-    piecesPosition = Buffer.byteLength(strData.slice(0, piecesPosition));
+    data = b.encode(metadata);
+    const dict = Buffer.from(`6:pieces${piecesLength}:`);
+    piecesPosition = data.indexOf(dict) + dict.length;
 
     // Write first part of torrent to stream.
     process.nextTick(() => {
@@ -292,7 +290,7 @@ export function make(
     if (hasher.unknownLengths) {
       populateInfo();
       info.pieces = Buffer.concat(pieces);
-      data = Buffer.from(b.encode(metadata), 'binary');
+      data = b.encode(metadata);
       hasher.emit('data', data);
       done(null, new Torrent(metadata));
       return;
