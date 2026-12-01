@@ -696,4 +696,58 @@ describe('Hasher', () => {
       });
     }
   });
+
+  it('Emits stat events during pure-path discovery before ready', (done) => {
+    const hasher = new Hasher(folder, ['.']);
+    const events: Array<{ file: string; found: number; pending: number }> = [];
+    let readyFired = false;
+
+    hasher.on('stat', (file: string, found: number, pending: number) => {
+      expect(readyFired).to.be.false;
+      events.push({ file, found, pending });
+    });
+
+    hasher.on('ready', () => {
+      readyFired = true;
+      expect(events.length).to.be.greaterThan(hasher.files.length);
+      expect(events[events.length - 1].found).to.equal(hasher.files.length);
+      for (const ev of events) {
+        expect(ev.file).to.be.a('string');
+        expect(ev.found >= 0).to.be.true;
+        expect(ev.pending >= 0).to.be.true;
+      }
+      hasher.destroy();
+      done();
+    });
+  });
+
+  it('Emits stat events during mixed-list discovery before ready', (done) => {
+    const pt = new stream.PassThrough();
+    pt.end(Buffer.from('hello'));
+    const hasher = new Hasher(folder, [
+      '.',
+      { stream: pt, path: 'extra.txt', length: 5 },
+    ]);
+    const events: Array<{ file: string; found: number; pending: number }> = [];
+    let readyFired = false;
+
+    hasher.on('stat', (file: string, found: number, pending: number) => {
+      expect(readyFired).to.be.false;
+      events.push({ file, found, pending });
+    });
+
+    hasher.on('ready', () => {
+      readyFired = true;
+      expect(events.length).to.be.greaterThan(0);
+      // Files discovered by statting (excludes the stream entry)
+      expect(events[events.length - 1].found).to.equal(hasher.files.length - 1);
+      for (const ev of events) {
+        expect(ev.file).to.be.a('string');
+        expect(ev.found >= 0).to.be.true;
+        expect(ev.pending >= 0).to.be.true;
+      }
+      hasher.destroy();
+      done();
+    });
+  });
 });

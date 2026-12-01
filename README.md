@@ -156,6 +156,13 @@ Continues hashing if paused or pauses if not.
 
 Stops hashing completely. Closes file descriptors and does not emit any more events.
 
+### Event: 'stat'
+* `string` - file
+* `number` - found
+* `number` - pending
+
+Emitted as each path is statted before `ready`, reporting the path just statted, total files discovered so far, and remaining queued/in-flight stats.
+
 ### Event: 'ready'
 
 Finished examining files to be hashed and ready to start hashing their contents.

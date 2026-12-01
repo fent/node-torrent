@@ -131,7 +131,9 @@ export default class Hasher extends Stream {
     }
 
     if (list.some(isStreamInput)) {
-      resolveInputs(this.dir, list, this.maxFiles).then(
+      resolveInputs(this.dir, list, this.maxFiles, (file, found, pending) => {
+        this.emit('stat', file, found, pending);
+      }).then(
         (items) => this._beginHashing(items),
         (err: Error) => this._emitError(err),
       );
@@ -735,6 +737,12 @@ export default class Hasher extends Stream {
     const stat = await statQueue.push(filepath);
 
     if (stat.isDirectory()) {
+      this.emit(
+        'stat',
+        filepath,
+        this.files.length,
+        statQueue.length() + statQueue.running(),
+      );
       const dirfiles = await fs.promises.readdir(filepath);
       const subfiles = dirfiles.map((dirfile) => path.join(file, dirfile));
       await this._getFilesStats(statQueue, subfiles);
@@ -743,6 +751,19 @@ export default class Hasher extends Stream {
         length: stat.size,
         path: util.splitPath(file),
       });
+      this.emit(
+        'stat',
+        filepath,
+        this.files.length,
+        statQueue.length() + statQueue.running(),
+      );
+    } else {
+      this.emit(
+        'stat',
+        filepath,
+        this.files.length,
+        statQueue.length() + statQueue.running(),
+      );
     }
   }
 

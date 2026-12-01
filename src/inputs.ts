@@ -21,6 +21,11 @@ export interface StreamEntry {
 }
 
 export type HasherInput = string | FileEntry | Readable | StreamEntry;
+export type StatCallback = (
+  file: string,
+  found: number,
+  pending: number,
+) => void;
 
 /**
  * An input resolved to a torrent path. Exactly one source field is set:
@@ -154,11 +159,13 @@ const walkPath = async (
   dir: string,
   statQueue: Queue<string, fs.Stats>,
   relPath: string,
+  onStat: (filepath: string, isFile: boolean) => void,
 ): Promise<ResolvedItem[]> => {
   const fullPath = path.join(dir, relPath);
   const stat = await statQueue.push(fullPath);
 
   if (stat.isFile()) {
+    onStat(fullPath, true);
     return [
       {
         path: util.splitPath(relPath),
@@ -168,10 +175,14 @@ const walkPath = async (
     ];
   }
 
+  onStat(fullPath, false);
+
   if (stat.isDirectory()) {
     const names = (await fs.promises.readdir(fullPath)).sort();
     const children = await Promise.all(
-      names.map((name) => walkPath(dir, statQueue, path.join(relPath, name))),
+      names.map((name) =>
+        walkPath(dir, statQueue, path.join(relPath, name), onStat),
+      ),
     );
     return children.flat();
   }
@@ -186,12 +197,13 @@ const collectPath = (
   dir: string,
   statQueue: Queue<string, fs.Stats>,
   input: string,
+  onStat: (filepath: string, isFile: boolean) => void,
 ): Promise<ResolvedItem[]> => {
   const relPath = path.normalize(input);
   if (path.isAbsolute(relPath) || relPath.split(path.sep).includes('..')) {
     return Promise.reject(new Error(`Path traversal detected: ${relPath}`));
   }
-  return walkPath(dir, statQueue, relPath);
+  return walkPath(dir, statQueue, relPath, onStat);
 };
 
 /**
@@ -277,12 +289,18 @@ export const resolveInputs = async (
   dir: string,
   list: HasherInput[],
   maxFiles: number,
+  onStat: StatCallback,
 ): Promise<ResolvedItem[]> => {
   const baseName = path.basename(dir) || 'stream';
   const statQueue = new Queue<string, fs.Stats>(
     (filepath) => fs.promises.stat(filepath),
     maxFiles,
   );
+  let found = 0;
+  const reportStat = (filepath: string, isFile: boolean) => {
+    if (isFile) found++;
+    onStat(filepath, found, statQueue.length() + statQueue.running());
+  };
 
   const groups = list.map(async (input): Promise<ResolvedItem[]> => {
     if (isReadableStream(input)) {
@@ -292,7 +310,7 @@ export const resolveInputs = async (
       return [streamEntryItem(input, baseName)];
     }
     if (typeof input === 'string') {
-      return collectPath(dir, statQueue, input);
+      return collectPath(dir, statQueue, input, reportStat);
     }
     throw new Error('Mixed lists can only contain file paths and streams');
   });
