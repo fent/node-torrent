@@ -250,19 +250,25 @@ export default class Hasher extends Stream {
    */
   private async _resolveInputs(list: HasherInput[]): Promise<ResolvedItem[]> {
     const baseName = path.basename(this.dir) || 'stream';
-    const items: ResolvedItem[] = [];
+    const statQueue = new Queue<string, fs.Stats>(
+      (filepath) => fs.promises.stat(filepath),
+      this.maxFiles,
+    );
 
-    for (const input of list) {
+    const groups = list.map(async (input): Promise<ResolvedItem[]> => {
       if (isReadableStream(input)) {
-        items.push(this._streamItem(input, baseName));
-      } else if (isStreamEntry(input)) {
-        items.push(this._streamEntryItem(input, baseName));
-      } else if (typeof input === 'string') {
-        await this._collectPath(input, items);
-      } else {
-        throw new Error('Mixed lists can only contain file paths and streams');
+        return [this._streamItem(input, baseName)];
       }
-    }
+      if (isStreamEntry(input)) {
+        return [this._streamEntryItem(input, baseName)];
+      }
+      if (typeof input === 'string') {
+        return this._collectPath(statQueue, input);
+      }
+      throw new Error('Mixed lists can only contain file paths and streams');
+    });
+
+    const items = (await Promise.all(groups)).flat();
 
     await Promise.all(
       items.map(async (item) => {
@@ -314,41 +320,47 @@ export default class Hasher extends Stream {
    * Validates an input path, then expands it into files in list order.
    */
   private async _collectPath(
+    statQueue: Queue<string, fs.Stats>,
     input: string,
-    items: ResolvedItem[],
-  ): Promise<void> {
+  ): Promise<ResolvedItem[]> {
     const relPath = path.normalize(input);
     if (path.isAbsolute(relPath) || relPath.split(path.sep).includes('..')) {
       throw new Error(`Path traversal detected: ${relPath}`);
     }
-    await this._walkPath(relPath, items);
+    return this._walkPath(statQueue, relPath);
   }
 
   /**
-   * Recursively walks a path. Directories are expanded in sorted order.
+   * Recursively walks a path in parallel. Directories are expanded in sorted order.
    */
   private async _walkPath(
+    statQueue: Queue<string, fs.Stats>,
     relPath: string,
-    items: ResolvedItem[],
-  ): Promise<void> {
+  ): Promise<ResolvedItem[]> {
     const fullPath = path.join(this.dir, relPath);
-    const stat = await fs.promises.stat(fullPath);
+    const stat = await statQueue.push(fullPath);
 
     if (stat.isFile()) {
-      items.push({
-        path: util.splitPath(relPath),
-        length: stat.size,
-        filepath: fullPath,
-      });
-      return;
+      return [
+        {
+          path: util.splitPath(relPath),
+          length: stat.size,
+          filepath: fullPath,
+        },
+      ];
     }
 
     if (stat.isDirectory()) {
       const names = (await fs.promises.readdir(fullPath)).sort();
-      for (const name of names) {
-        await this._walkPath(path.join(relPath, name), items);
-      }
+      const children = await Promise.all(
+        names.map((name) =>
+          this._walkPath(statQueue, path.join(relPath, name)),
+        ),
+      );
+      return children.flat();
     }
+
+    return [];
   }
 
   /**

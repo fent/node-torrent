@@ -503,4 +503,45 @@ describe('Hasher', () => {
     hasher.on('error', done);
     explicit.end(Buffer.alloc(10));
   });
+
+  it('Stats mixed list paths in parallel and ignores non-file entries', (done) => {
+    const originalStat = fs.promises.stat;
+    let active = 0;
+    let maxActive = 0;
+
+    fs.promises.stat = (async (p: fs.PathLike) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      active--;
+      if (String(p).endsWith('special')) {
+        return { isFile: () => false, isDirectory: () => false };
+      }
+      return originalStat(p);
+    }) as unknown as typeof fs.promises.stat;
+
+    const pt = new stream.PassThrough();
+    const hasher = new Hasher(folder, [
+      'click.jpg',
+      'special',
+      'heart.jpg',
+      { stream: pt, path: 'extra.bin', length: 4 },
+    ]);
+
+    hasher.on('ready', () => {
+      fs.promises.stat = originalStat;
+      expect(maxActive).to.be.greaterThan(1);
+      expect(hasher.files.map((f) => f.path)).to.deep.equal([
+        ['click.jpg'],
+        ['heart.jpg'],
+        ['extra.bin'],
+      ]);
+    });
+    hasher.on('end', done);
+    hasher.on('error', (err) => {
+      fs.promises.stat = originalStat;
+      done(err);
+    });
+    pt.end(Buffer.alloc(4));
+  });
 });
