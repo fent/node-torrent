@@ -1,13 +1,31 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import { type Readable, Stream } from 'node:stream';
 import StreamSpeed from 'streamspeed';
 
+import {
+  type FileEntry,
+  type HasherInput,
+  isReadableStream,
+  isStreamEntry,
+  isStreamInput,
+  type ResolvedItem,
+  resolveInputs,
+  type StreamEntry,
+  sortByPath,
+} from './inputs';
 import Queue from './queue';
 import { isValidPathSegment } from './schema';
 import * as util from './util';
+
+export {
+  type FileEntry,
+  type HasherInput,
+  isReadableStream,
+  isStreamEntry,
+  type StreamEntry,
+};
 
 /**
  * defaults
@@ -30,37 +48,11 @@ const round = (num: number, dec: number): number => {
   return Math.round(num * pow) / pow;
 };
 
-export interface FileEntry {
-  length: number;
-  path: string[];
-  md5sum?: string;
-}
-
-export interface StreamEntry {
-  stream: Readable;
-  /** Defaults to the stream's inferred path, or the torrent name. */
-  path?: string | string[];
-  length?: number;
-}
-
-export type HasherInput = string | FileEntry | Readable | StreamEntry;
-
 export interface FileTask extends FileEntry {
   piece: number;
   offset: number;
   stream?: Readable;
 }
-
-/**
- * An input resolved to a torrent path. Exactly one source field is set:
- * `stream` for readable inputs or `filepath` for files on disk. `length` stays
- * undefined for streams whose size cannot be inferred.
- */
-type ResolvedItem = {
-  path: string[];
-  length?: number;
-  autoNamed?: boolean;
-} & ({ stream: Readable } | { filepath: string });
 
 export interface PieceBuffer {
   buffer: Buffer | null;
@@ -73,94 +65,13 @@ export interface HasherOptions {
   stopOnErr?: boolean;
 }
 
-export const isReadableStream = (val: unknown): val is Readable =>
-  typeof val === 'object' &&
-  val !== null &&
-  typeof (val as Readable).pipe === 'function';
-
-export const isStreamEntry = (val: unknown): val is StreamEntry =>
-  typeof val === 'object' && val !== null && 'stream' in val;
-
-const isStreamInput = (item: unknown): item is Readable | StreamEntry =>
-  isReadableStream(item) || isStreamEntry(item);
-
-/**
- * Infers a path from a stream that knows where its data comes from,
- * such as an `fs.ReadStream`.
- */
-const inferStreamPath = (stream: Readable): string[] | null => {
-  const streamPath = (stream as { path?: unknown }).path;
-  if (typeof streamPath === 'string') return [path.basename(streamPath)];
-  if (Buffer.isBuffer(streamPath)) {
-    return [path.basename(streamPath.toString())];
-  }
-  return null;
-};
-
-const getReadStreamLength = async (
-  stream: fs.ReadStream,
-): Promise<number | undefined> => {
-  // A partially read stream no longer represents its full file.
-  if (stream.bytesRead > 0 || !stream.path) return undefined;
-
-  let stat: fs.Stats;
-  try {
-    stat = await fs.promises.stat(stream.path as fs.PathLike);
-  } catch {
-    return undefined;
-  }
-  if (!stat.isFile()) return undefined;
-
-  const range = stream as fs.ReadStream & { start?: number; end?: number };
-  const start = typeof range.start === 'number' ? range.start : 0;
-  const end = Number.isFinite(range.end)
-    ? (range.end as number)
-    : stat.size - 1;
-  const lastByte = Math.min(end, stat.size - 1);
-  return Math.max(0, lastByte - start + 1);
-};
-
-/**
- * Infers a stream's length when that information is cheap and reliable.
- * `fs.ReadStream` lengths come from the file size, adjusted for any
- * `start`/`end` range. HTTP responses can use `Content-Length`.
- */
-const inferStreamLength = (stream: Readable): Promise<number | undefined> => {
-  if (stream instanceof fs.ReadStream) return getReadStreamLength(stream);
-
-  if (stream instanceof IncomingMessage) {
-    const header = stream.headers['content-length'];
-    if (typeof header === 'string') {
-      const length = Number.parseInt(header, 10);
-      if (Number.isInteger(length) && length >= 0) {
-        return Promise.resolve(length);
-      }
-    }
-  }
-
-  return Promise.resolve(undefined);
-};
-
-/**
- * Allows arrays of objects with a `path` property to be
- * sorted alphabetically
- */
-const sortByPath = (a: FileEntry, b: FileEntry): number => {
-  const len = Math.min(a.path.length, b.path.length);
-  for (let i = 0; i < len; i++) {
-    if (a.path[i] < b.path[i]) return -1;
-    if (a.path[i] > b.path[i]) return 1;
-  }
-  return a.path.length - b.path.length;
-};
-
 /**
  * Builds a torrent's file list and hashes it into pieces.
  *
  * Inputs are first resolved and validated, then piece offsets are planned. When
  * every input length is known, files are read in parallel. If any stream length
- * is unknown, hashing switches to a single sequential pass because each input's
- * starting offset depends on everything before it.
+ * is unknown, any 2+ known-length prefix items are hashed in parallel before
+ * switching to a sequential pass for the remaining items.
  */
 export default class Hasher extends Stream {
   public pieceLength: number;
@@ -220,7 +131,7 @@ export default class Hasher extends Stream {
     }
 
     if (list.some(isStreamInput)) {
-      this._resolveInputs(list).then(
+      resolveInputs(this.dir, list, this.maxFiles).then(
         (items) => this._beginHashing(items),
         (err: Error) => this._emitError(err),
       );
@@ -231,7 +142,7 @@ export default class Hasher extends Stream {
   }
 
   // ---------------------------------------------------------------------------
-  // Input resolution
+  // Setup
   // ---------------------------------------------------------------------------
 
   /**
@@ -239,200 +150,6 @@ export default class Hasher extends Stream {
    */
   private _emitError(err: Error): void {
     process.nextTick(() => this.emit('error', err));
-  }
-
-  /**
-   * Resolves streams and paths into a single ordered list of torrent entries.
-   *
-   * Unlike pure path lists (which are sorted globally), the order of the input
-   * list is authoritative here. Directories are expanded in place and their
-   * entries are sorted within that directory.
-   */
-  private async _resolveInputs(list: HasherInput[]): Promise<ResolvedItem[]> {
-    const baseName = path.basename(this.dir) || 'stream';
-    const statQueue = new Queue<string, fs.Stats>(
-      (filepath) => fs.promises.stat(filepath),
-      this.maxFiles,
-    );
-
-    const groups = list.map(async (input): Promise<ResolvedItem[]> => {
-      if (isReadableStream(input)) {
-        return [this._streamItem(input, baseName)];
-      }
-      if (isStreamEntry(input)) {
-        return [this._streamEntryItem(input, baseName)];
-      }
-      if (typeof input === 'string') {
-        return this._collectPath(statQueue, input);
-      }
-      throw new Error('Mixed lists can only contain file paths and streams');
-    });
-
-    const items = (await Promise.all(groups)).flat();
-
-    await Promise.all(
-      items.map(async (item) => {
-        if ('stream' in item && item.length === undefined) {
-          item.length = await inferStreamLength(item.stream);
-        }
-      }),
-    );
-
-    this._validateItems(items);
-    this._assignNames(items);
-    return items;
-  }
-
-  /**
-   * Builds a torrent entry for a bare readable stream.
-   */
-  private _streamItem(stream: Readable, baseName: string): ResolvedItem {
-    return {
-      stream,
-      path: inferStreamPath(stream) ?? [baseName],
-      autoNamed: true,
-    };
-  }
-
-  /**
-   * Builds a torrent entry for a `{ stream, path, length }` input.
-   */
-  private _streamEntryItem(entry: StreamEntry, baseName: string): ResolvedItem {
-    const rawPath = entry.path;
-    let itemPath: string[];
-    if (rawPath == null) {
-      itemPath = inferStreamPath(entry.stream) ?? [baseName];
-    } else if (Array.isArray(rawPath)) {
-      itemPath = rawPath;
-    } else {
-      itemPath = util.splitPath(rawPath);
-    }
-
-    return {
-      stream: entry.stream,
-      path: itemPath,
-      length: entry.length,
-      autoNamed: rawPath == null,
-    };
-  }
-
-  /**
-   * Validates an input path, then expands it into files in list order.
-   */
-  private async _collectPath(
-    statQueue: Queue<string, fs.Stats>,
-    input: string,
-  ): Promise<ResolvedItem[]> {
-    const relPath = path.normalize(input);
-    if (path.isAbsolute(relPath) || relPath.split(path.sep).includes('..')) {
-      throw new Error(`Path traversal detected: ${relPath}`);
-    }
-    return this._walkPath(statQueue, relPath);
-  }
-
-  /**
-   * Recursively walks a path in parallel. Directories are expanded in sorted order.
-   */
-  private async _walkPath(
-    statQueue: Queue<string, fs.Stats>,
-    relPath: string,
-  ): Promise<ResolvedItem[]> {
-    const fullPath = path.join(this.dir, relPath);
-    const stat = await statQueue.push(fullPath);
-
-    if (stat.isFile()) {
-      return [
-        {
-          path: util.splitPath(relPath),
-          length: stat.size,
-          filepath: fullPath,
-        },
-      ];
-    }
-
-    if (stat.isDirectory()) {
-      const names = (await fs.promises.readdir(fullPath)).sort();
-      const children = await Promise.all(
-        names.map((name) =>
-          this._walkPath(statQueue, path.join(relPath, name)),
-        ),
-      );
-      return children.flat();
-    }
-
-    return [];
-  }
-
-  /**
-   * Rejects invalid paths and stream lengths.
-   */
-  private _validateItems(items: ResolvedItem[]): void {
-    for (const item of items) {
-      const label = item.path.join('/');
-      if (
-        item.path.length === 0 ||
-        !item.path.every(
-          (seg) =>
-            typeof seg === 'string' && isValidPathSegment(Buffer.from(seg)),
-        )
-      ) {
-        throw new Error(`Path traversal detected: ${label}`);
-      }
-
-      if (
-        'stream' in item &&
-        item.length !== undefined &&
-        (!Number.isInteger(item.length) || item.length < 0)
-      ) {
-        throw new Error(
-          `Invalid stream length for "${label}": must be a non-negative integer`,
-        );
-      }
-    }
-  }
-
-  /**
-   * Reserves explicit paths and gives unnamed streams unique suffixes.
-   */
-  private _assignNames(items: ResolvedItem[]): void {
-    const usedPaths = new Set<string>();
-
-    // Explicit paths, including files found on disk, must be unique.
-    for (const item of items) {
-      if (item.autoNamed) continue;
-      const key = item.path.join('/');
-      if (usedPaths.has(key)) {
-        throw new Error(`Duplicate path: ${key}`);
-      }
-      usedPaths.add(key);
-    }
-
-    // Unnamed streams avoid both disk paths and other stream paths.
-    for (const item of items) {
-      if (!item.autoNamed) continue;
-      const basePath = item.path;
-      let candidate = basePath;
-      let suffix = 0;
-      while (usedPaths.has(candidate.join('/'))) {
-        suffix++;
-        candidate = [
-          ...basePath.slice(0, -1),
-          `${basePath[basePath.length - 1]}-${suffix}`,
-        ];
-      }
-      item.path = candidate;
-      usedPaths.add(candidate.join('/'));
-    }
-
-    // A file path cannot also be a directory prefix of another path.
-    for (const item of items) {
-      for (let i = 1; i < item.path.length; i++) {
-        const prefix = item.path.slice(0, i).join('/');
-        if (usedPaths.has(prefix)) {
-          throw new Error(`Path conflict: ${prefix}`);
-        }
-      }
-    }
   }
 
   /**
@@ -499,8 +216,8 @@ export default class Hasher extends Stream {
    * Starts hashing a resolved stream/path list.
    *
    * When every length is known, piece offsets can be planned up front and files
-   * are hashed in parallel. If any stream length is unknown, hashing falls back
-   * to a single sequential pass because later offsets cannot be known yet.
+   * are hashed in parallel. If any stream length is unknown, hashing switches
+   * to the unknown-length path (parallelizing any 2+ known-length prefix).
    */
   private _beginHashing(items: ResolvedItem[]): void {
     if (items.some((item) => item.length === undefined)) {
@@ -547,28 +264,20 @@ export default class Hasher extends Stream {
    * offset within that piece.
    */
   _CreateFileTasks(): void {
-    // Variables to help calculate piece position.
     let totalSize = 0;
     let piece = 0;
     let offset = 0;
 
-    // Create tasks to figure out what pieces belong to exactly
-    // what files and what part of the files.
     this.filetasks = [];
     this.files.forEach((task) => {
       this.filetasks.push({
         length: task.length,
         path: task.path,
-        // Piece this task will read from or write to.
         piece,
-        // Piece buffer offset to start reading or writing at.
         offset,
       });
 
-      // Add file length to total size.
       totalSize += task.length;
-
-      // Get piece next task will write to and its offset.
       piece = Math.floor(totalSize / this.pieceLength);
       offset = totalSize - this.pieceLength * piece;
     });
@@ -586,6 +295,129 @@ export default class Hasher extends Stream {
   // ---------------------------------------------------------------------------
 
   /**
+   * Hashes a single planned task into `pieces`.
+   */
+  private _hashParallelTask(
+    task: FileTask,
+    pieces: Array<PieceBuffer | null>,
+    onBytes?: (bytes: number) => void,
+  ): Promise<void> {
+    return new Promise<void>((resolve) => {
+      if (this.err || this.stopped) {
+        resolve();
+        return;
+      }
+
+      let readSoFar = 0;
+      const baseDir = path.resolve(this.dir);
+      const file = path.resolve(baseDir, ...task.path);
+      const relative = path.relative(baseDir, file);
+      if (
+        relative.startsWith('..') ||
+        path.isAbsolute(relative) ||
+        !task.path.every((seg) => isValidPathSegment(Buffer.from(seg)))
+      ) {
+        if (!this.err)
+          this.emit('error', new Error(`Path traversal detected: ${file}`));
+        resolve();
+        return;
+      }
+
+      const rs = task.stream || fs.createReadStream(file);
+      this.streamGroup.add(rs);
+
+      const finish = (err?: Error) => {
+        rs.removeListener('open', onOpen);
+        rs.removeListener('data', onData);
+        rs.removeListener('error', onError);
+        rs.removeListener('end', onEnd);
+        if (err) {
+          // Keep a no-op listener so subsequent errors on the failed stream
+          // do not become uncaught exceptions.
+          rs.on('error', () => undefined);
+          if (!this.err) this.emit('error', err);
+        }
+        resolve();
+      };
+
+      const onOpen = () => {
+        this.emit('open', file);
+      };
+
+      const onData = (chunk: string | Buffer) => {
+        if (this.err) {
+          rs.destroy();
+          finish();
+          return;
+        }
+        const data = chunk as Buffer;
+        if (readSoFar + data.length > task.length) {
+          rs.destroy();
+          finish(
+            new Error(
+              `Stream length mismatch for "${file}": expected ${task.length} bytes but received more`,
+            ),
+          );
+          return;
+        }
+
+        // A chunk can begin partway through a piece and may span several.
+        let pieceIndex =
+          task.piece + Math.floor((task.offset + readSoFar) / this.pieceLength);
+        const targetStart = (task.offset + readSoFar) % this.pieceLength;
+        let sourceWritten = this._writePiece(
+          pieces,
+          pieceIndex,
+          targetStart,
+          data,
+          0,
+          data.length,
+          file,
+          readSoFar,
+        );
+
+        while (sourceWritten < data.length) {
+          pieceIndex += 1;
+          sourceWritten += this._writePiece(
+            pieces,
+            pieceIndex,
+            0,
+            data,
+            sourceWritten,
+            data.length,
+            file,
+            readSoFar,
+          );
+        }
+
+        readSoFar += data.length;
+        onBytes?.(data.length);
+      };
+
+      const onError = (err: Error) => {
+        finish(err);
+      };
+
+      const onEnd = () => {
+        if (readSoFar !== task.length) {
+          finish(
+            new Error(
+              `Stream length mismatch for "${file}": expected ${task.length} bytes but received ${readSoFar}`,
+            ),
+          );
+          return;
+        }
+        finish();
+      };
+
+      rs.on('open', onOpen);
+      rs.on('data', onData);
+      rs.on('error', onError);
+      rs.on('end', onEnd);
+    });
+  }
+
+  /**
    * Hashes a fully planned file list in parallel.
    *
    * Only used when every input length is known, since piece offsets must be
@@ -601,7 +433,6 @@ export default class Hasher extends Stream {
     this.hashing = true;
     this.stopped = false;
 
-    // Create piece objects.
     const pieces: Array<PieceBuffer | null> = [];
     for (let i = 0; i < this.pieces; i++) {
       pieces[i] = {
@@ -615,10 +446,7 @@ export default class Hasher extends Stream {
       lastPiece.length = this.lastPieceLength;
     }
 
-    // Keep track of progress.
     let totalRead = 0;
-
-    // Keep track of reading speed.
     this.streamGroup = new StreamSpeed();
     let lastPercent = 0;
     let speed = 0;
@@ -629,129 +457,20 @@ export default class Hasher extends Stream {
       avg = a;
     });
 
+    const onBytes = (bytes: number) => {
+      totalRead += bytes;
+      const percent = round((totalRead / this.totalSize) * 100, 2);
+      if (lastPercent !== percent) {
+        this.emit('progress', percent, speed, avg);
+        lastPercent = percent;
+      }
+    };
+
     const filesqueue = new Queue<FileTask>(
-      (task) =>
-        new Promise<void>((resolve) => {
-          if (this.err || this.stopped) {
-            resolve();
-            return;
-          }
-
-          // Keep track how much has been read.
-          let readSoFar = 0;
-          let pieceIndex = task.piece;
-          let finished = false;
-
-          const finish = (err?: Error) => {
-            if (finished) return;
-            finished = true;
-            if (err && !this.err) this.emit('error', err);
-            resolve();
-          };
-
-          // Open file for reading.
-          const baseDir = path.resolve(this.dir);
-          const file = path.resolve(baseDir, ...task.path);
-          const relative = path.relative(baseDir, file);
-          if (
-            relative.startsWith('..') ||
-            path.isAbsolute(relative) ||
-            !task.path.every((seg) => isValidPathSegment(Buffer.from(seg)))
-          ) {
-            finish(new Error(`Path traversal detected: ${file}`));
-            return;
-          }
-          const rs = task.stream || fs.createReadStream(file);
-          this.streamGroup.add(rs);
-
-          rs.on('open', () => {
-            this.emit('open', file);
-          });
-
-          rs.on('data', (chunk: string | Buffer) => {
-            if (finished) return;
-            if (this.err) {
-              rs.destroy();
-              finish();
-              return;
-            }
-            const data = chunk as Buffer;
-            if (readSoFar + data.length > task.length) {
-              rs.destroy();
-              finish(
-                new Error(
-                  `Stream length mismatch for "${file}": expected ${task.length} bytes but received more`,
-                ),
-              );
-              return;
-            }
-            // A chunk can begin partway through a piece and may span several.
-            // Recalculate the current piece from the task's starting offset.
-            pieceIndex =
-              task.piece +
-              Math.floor((task.offset + readSoFar) / this.pieceLength);
-
-            // Write the chunk into its piece buffer(s).
-            const targetStart = (task.offset + readSoFar) % this.pieceLength;
-            let sourceWritten = this._writePiece(
-              pieces,
-              pieceIndex,
-              targetStart,
-              data,
-              0,
-              data.length,
-              file,
-              readSoFar,
-            );
-
-            while (sourceWritten < data.length) {
-              pieceIndex += 1;
-              sourceWritten += this._writePiece(
-                pieces,
-                pieceIndex,
-                0,
-                data,
-                sourceWritten,
-                data.length,
-                file,
-                readSoFar,
-              );
-            }
-
-            // Update amount of bytes written to buffer.
-            readSoFar += data.length;
-            totalRead += data.length;
-
-            // Emit hash event with piece info and progress.
-            const percent = round((totalRead / this.totalSize) * 100, 2);
-            if (lastPercent !== percent) {
-              this.emit('progress', percent, speed, avg);
-              lastPercent = percent;
-            }
-          });
-
-          // Close this file when there is an error or finished reading.
-          rs.on('error', (err: Error) => {
-            finish(err);
-          });
-
-          rs.on('end', () => {
-            if (finished) return;
-            if (readSoFar !== task.length) {
-              finish(
-                new Error(
-                  `Stream length mismatch for "${file}": expected ${task.length} bytes but received ${readSoFar}`,
-                ),
-              );
-              return;
-            }
-            finish();
-          });
-        }),
+      (task) => this._hashParallelTask(task, pieces, onBytes),
       this.maxFiles,
     );
 
-    // Start queueing jobs and emit end once all tasks finish.
     void Promise.all(
       this.filetasks.map((filetask) => filesqueue.push(filetask)),
     ).then(() => {
@@ -801,21 +520,23 @@ export default class Hasher extends Stream {
 
       await new Promise<void>((resolve) => {
         let fileLength = 0;
-        let finished = false;
         const file = path.join(this.dir, ...item.path);
         const rs =
           'stream' in item ? item.stream : fs.createReadStream(item.filepath);
         this.streamGroup.add(rs);
 
         const finish = (err?: Error) => {
-          if (finished) return;
-          finished = true;
-          if (err && !this.err) this.emit('error', err);
+          rs.removeListener('data', onData);
+          rs.removeListener('error', onError);
+          rs.removeListener('end', onEnd);
+          if (err) {
+            rs.on('error', () => undefined);
+            if (!this.err) this.emit('error', err);
+          }
           resolve();
         };
 
-        rs.on('data', (chunk: string | Buffer) => {
-          if (finished) return;
+        const onData = (chunk: string | Buffer) => {
           const data = chunk as Buffer;
           fileLength += data.length;
           this.totalSize += data.length;
@@ -846,14 +567,13 @@ export default class Hasher extends Stream {
               bytesWritten = 0;
             }
           }
-        });
+        };
 
-        rs.on('error', (err: Error) => {
+        const onError = (err: Error) => {
           finish(err);
-        });
+        };
 
-        rs.on('end', () => {
-          if (finished) return;
+        const onEnd = () => {
           if (item.length !== undefined && fileLength !== item.length) {
             finish(
               new Error(
@@ -867,7 +587,11 @@ export default class Hasher extends Stream {
             path: item.path,
           });
           finish();
-        });
+        };
+
+        rs.on('data', onData);
+        rs.on('error', onError);
+        rs.on('end', onEnd);
       });
     }
 
@@ -903,12 +627,18 @@ export default class Hasher extends Stream {
     pieceBuffer: Buffer,
   ): Promise<{ bytesWritten: number; pieceIndex: number }> {
     let totalSize = 0;
-    const tasks = prefix.map((item) => {
+    const tasks: FileTask[] = prefix.map((item) => {
       const length = item.length as number;
       const piece = Math.floor(totalSize / this.pieceLength);
       const offset = totalSize % this.pieceLength;
       totalSize += length;
-      return { item, length, piece, offset };
+      return {
+        length,
+        path: item.path,
+        piece,
+        offset,
+        stream: 'stream' in item ? item.stream : undefined,
+      };
     });
 
     const fullPieces = Math.floor(totalSize / this.pieceLength);
@@ -923,99 +653,8 @@ export default class Hasher extends Stream {
       };
     }
 
-    const filesqueue = new Queue<(typeof tasks)[number]>(
-      (task) =>
-        new Promise<void>((resolve) => {
-          if (this.err || this.stopped) {
-            resolve();
-            return;
-          }
-
-          let readSoFar = 0;
-          const file = path.join(this.dir, ...task.item.path);
-          const rs =
-            'stream' in task.item
-              ? task.item.stream
-              : fs.createReadStream(task.item.filepath);
-          this.streamGroup.add(rs);
-
-          const finish = (err?: Error) => {
-            rs.removeListener('data', onData);
-            rs.removeListener('error', onError);
-            rs.removeListener('end', onEnd);
-            if (err && !this.err) this.emit('error', err);
-            resolve();
-          };
-
-          const onData = (chunk: string | Buffer) => {
-            if (this.err) {
-              rs.destroy();
-              finish();
-              return;
-            }
-            const data = chunk as Buffer;
-            if (readSoFar + data.length > task.length) {
-              rs.destroy();
-              finish(
-                new Error(
-                  `Stream length mismatch for "${file}": expected ${task.length} bytes but received more`,
-                ),
-              );
-              return;
-            }
-
-            let pieceIndex =
-              task.piece +
-              Math.floor((task.offset + readSoFar) / this.pieceLength);
-            const targetStart = (task.offset + readSoFar) % this.pieceLength;
-            let sourceWritten = this._writePiece(
-              pieces,
-              pieceIndex,
-              targetStart,
-              data,
-              0,
-              data.length,
-              file,
-              readSoFar,
-            );
-
-            while (sourceWritten < data.length) {
-              pieceIndex += 1;
-              sourceWritten += this._writePiece(
-                pieces,
-                pieceIndex,
-                0,
-                data,
-                sourceWritten,
-                data.length,
-                file,
-                readSoFar,
-              );
-            }
-
-            readSoFar += data.length;
-          };
-
-          const onError = (err: Error) => {
-            finish(err);
-          };
-
-          const onEnd = () => {
-            if (readSoFar !== task.length) {
-              finish(
-                new Error(
-                  `Stream length mismatch for "${file}": expected ${task.length} bytes but received ${readSoFar}`,
-                ),
-              );
-              return;
-            }
-            finish();
-          };
-
-          rs.on('data', onData);
-          rs.on('error', onError);
-          rs.on('end', onEnd);
-        }),
+    const filesqueue = new Queue<FileTask>(
+      (task) => this._hashParallelTask(task, pieces),
       this.maxFiles,
     );
 
@@ -1027,7 +666,7 @@ export default class Hasher extends Stream {
     for (const task of tasks) {
       this.files.push({
         length: task.length,
-        path: task.item.path,
+        path: task.path,
       });
     }
     this.totalSize = totalSize;
@@ -1070,6 +709,10 @@ export default class Hasher extends Stream {
     return size;
   }
 
+  // ---------------------------------------------------------------------------
+  // Path statting and lifecycle
+  // ---------------------------------------------------------------------------
+
   /**
    * Recursively traverses files to call fs.stat on them.
    * Will add all files in folders if any are encountered.
@@ -1078,7 +721,6 @@ export default class Hasher extends Stream {
     statQueue: Queue<string, fs.Stats>,
     list: string[],
   ): Promise<void> {
-    // Read all file stats in parallel.
     await Promise.all(list.map((file) => this._getFileStat(statQueue, file)));
   }
 
@@ -1092,7 +734,6 @@ export default class Hasher extends Stream {
     const filepath = path.join(this.dir, file);
     const stat = await statQueue.push(filepath);
 
-    // If this is a directory, add all files in it to torrent files.
     if (stat.isDirectory()) {
       const dirfiles = await fs.promises.readdir(filepath);
       const subfiles = dirfiles.map((dirfile) => path.join(file, dirfile));
@@ -1106,9 +747,7 @@ export default class Hasher extends Stream {
   }
 
   /**
-   * Allows pausing of the hashing process by storing functions from the
-   * file and read queues that will not get called back until resume()
-   * is called.
+   * Pauses all active read streams.
    */
   pause(): boolean {
     if (this.paused || !this.hashing) return false;
@@ -1122,7 +761,7 @@ export default class Hasher extends Stream {
   }
 
   /**
-   * Resumes hashing.
+   * Resumes all active read streams.
    */
   resume(): boolean {
     if (!this.paused) return false;
