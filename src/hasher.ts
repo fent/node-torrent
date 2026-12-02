@@ -419,8 +419,8 @@ export default class Hasher extends Stream {
       const lastIndex = this.pieces - 1;
       const lastPiece = pieces[lastIndex] as PieceBuffer;
       pieces[lastIndex] = null;
-      const buf = Buffer.from(
-        sha1((lastPiece.buffer as Buffer).subarray(0, this.lastPieceLength)),
+      const buf = sha1(
+        (lastPiece.buffer as Buffer).subarray(0, this.lastPieceLength),
       );
       const lastFile = path.join(
         this.dir,
@@ -727,7 +727,7 @@ export default class Hasher extends Stream {
     this.streamGroup = new StreamSpeed();
     this.totalSize = 0;
 
-    const pieceBuffer = Buffer.alloc(this.pieceLength);
+    const pieceBuffer = Buffer.allocUnsafe(this.pieceLength);
     let bytesWritten = 0;
     let pieceIndex = 0;
 
@@ -787,7 +787,7 @@ export default class Hasher extends Stream {
             offset += size;
 
             if (bytesWritten === this.pieceLength) {
-              const buf = Buffer.from(sha1(pieceBuffer));
+              const buf = sha1(pieceBuffer);
               this.emit(
                 'hash',
                 pieceIndex,
@@ -835,7 +835,7 @@ export default class Hasher extends Stream {
     // divides evenly, the last full piece was already emitted above.
     if (bytesWritten > 0) {
       const lastSlice = pieceBuffer.subarray(0, bytesWritten);
-      const buf = Buffer.from(sha1(lastSlice));
+      const buf = sha1(lastSlice);
       const lastFile = path.join(
         this.dir,
         ...this.files[this.files.length - 1].path,
@@ -924,7 +924,7 @@ export default class Hasher extends Stream {
     const piece = pieces[index];
     if (!piece) return 0;
     if (piece.buffer === null) {
-      piece.buffer = Buffer.alloc(piece.length);
+      piece.buffer = Buffer.allocUnsafe(piece.length);
     }
 
     // Write data to piece buffer and update bytes written.
@@ -935,7 +935,7 @@ export default class Hasher extends Stream {
     // Check if piece buffer is full.
     if (piece.bytesWritten === piece.length) {
       pieces[index] = null;
-      const buf = Buffer.from(sha1(piece.buffer));
+      const buf = sha1(piece.buffer);
       this.emit('hash', index, buf, file, readSoFar, size);
     }
 
