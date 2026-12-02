@@ -10,7 +10,7 @@ on:
 jobs:
   benchmarks:
     name: Run benchmarks
-    runs-on: ubuntu-latest
+    runs-on: codspeed-macro
     permissions:
       contents: read
       id-token: write
@@ -20,7 +20,7 @@ jobs:
       - name: Use Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 'lts/*'
           cache: npm
 
       - name: Install and build
@@ -32,4 +32,4 @@ jobs:
         uses: CodSpeedHQ/action@v5
         with:
           run: npm run bench -- --codspeed
-          mode: simulation
+          mode: walltime
