@@ -32,6 +32,7 @@ export {
  */
 const PIECE_LENGTH = 262144; // 256kb
 const MAX_FILES_OPENED = 250;
+const SMALL_FILE_THRESHOLD = 64 * 1024; // 64kb
 
 /**
  * Hashes a buffer.
@@ -530,6 +531,80 @@ export default class Hasher extends Stream {
   // ---------------------------------------------------------------------------
 
   /**
+   * Writes a buffer chunk into one or more piece buffers for a planned task.
+   */
+  private _writeChunk(
+    pieces: Array<PieceBuffer | null>,
+    task: FileTask,
+    readSoFar: number,
+    data: Buffer,
+    file: string,
+  ): void {
+    // A chunk can begin partway through a piece and may span several.
+    let pieceIndex =
+      task.piece + Math.floor((task.offset + readSoFar) / this.pieceLength);
+    const targetStart = (task.offset + readSoFar) % this.pieceLength;
+    let sourceWritten = this._writePiece(
+      pieces,
+      pieceIndex,
+      targetStart,
+      data,
+      0,
+      data.length,
+      file,
+      readSoFar,
+    );
+
+    while (sourceWritten < data.length) {
+      pieceIndex += 1;
+      sourceWritten += this._writePiece(
+        pieces,
+        pieceIndex,
+        0,
+        data,
+        sourceWritten,
+        data.length,
+        file,
+        readSoFar,
+      );
+    }
+  }
+
+  /**
+   * Fast path for small files: reads in one shot via fs.promises.readFile,
+   * avoiding ReadStream and StreamSpeed PassThrough allocations.
+   */
+  private async _hashSmallFile(
+    task: FileTask,
+    file: string,
+    pieces: Array<PieceBuffer | null>,
+    onBytes?: (bytes: number) => void,
+  ): Promise<void> {
+    this.emit('open', file);
+    let data: Buffer;
+    try {
+      data = await fs.promises.readFile(file);
+    } catch (err) {
+      this.emit('error', err);
+      return;
+    }
+    if (this.err || this.stopped) return;
+    if (data.length !== task.length) {
+      this.emit(
+        'error',
+        new Error(
+          `Stream length mismatch for "${file}": expected ${task.length} bytes but received ${data.length}`,
+        ),
+      );
+      return;
+    }
+    if (data.length > 0) {
+      this._writeChunk(pieces, task, 0, data, file);
+      onBytes?.(data.length);
+    }
+  }
+
+  /**
    * Hashes a single planned task into `pieces`.
    */
   private _hashParallelTask(
@@ -537,26 +612,28 @@ export default class Hasher extends Stream {
     pieces: Array<PieceBuffer | null>,
     onBytes?: (bytes: number) => void,
   ): Promise<void> {
+    if (this.err || this.stopped) {
+      return Promise.resolve();
+    }
+
+    const file = path.resolve(this._baseDir, ...task.path);
+    const relative = path.relative(this._baseDir, file);
+    if (
+      relative.startsWith('..') ||
+      path.isAbsolute(relative) ||
+      !task.path.every((seg) => isValidPathSegment(Buffer.from(seg)))
+    ) {
+      if (!this.err)
+        this.emit('error', new Error(`Path traversal detected: ${file}`));
+      return Promise.resolve();
+    }
+
+    if (!task.stream && task.length <= SMALL_FILE_THRESHOLD) {
+      return this._hashSmallFile(task, file, pieces, onBytes);
+    }
+
     return new Promise<void>((resolve) => {
-      if (this.err || this.stopped) {
-        resolve();
-        return;
-      }
-
       let readSoFar = 0;
-      const file = path.resolve(this._baseDir, ...task.path);
-      const relative = path.relative(this._baseDir, file);
-      if (
-        relative.startsWith('..') ||
-        path.isAbsolute(relative) ||
-        !task.path.every((seg) => isValidPathSegment(Buffer.from(seg)))
-      ) {
-        if (!this.err)
-          this.emit('error', new Error(`Path traversal detected: ${file}`));
-        resolve();
-        return;
-      }
-
       const rs = task.stream || fs.createReadStream(file);
       this.streamGroup.add(rs);
 
@@ -595,35 +672,7 @@ export default class Hasher extends Stream {
           return;
         }
 
-        // A chunk can begin partway through a piece and may span several.
-        let pieceIndex =
-          task.piece + Math.floor((task.offset + readSoFar) / this.pieceLength);
-        const targetStart = (task.offset + readSoFar) % this.pieceLength;
-        let sourceWritten = this._writePiece(
-          pieces,
-          pieceIndex,
-          targetStart,
-          data,
-          0,
-          data.length,
-          file,
-          readSoFar,
-        );
-
-        while (sourceWritten < data.length) {
-          pieceIndex += 1;
-          sourceWritten += this._writePiece(
-            pieces,
-            pieceIndex,
-            0,
-            data,
-            sourceWritten,
-            data.length,
-            file,
-            readSoFar,
-          );
-        }
-
+        this._writeChunk(pieces, task, readSoFar, data, file);
         readSoFar += data.length;
         onBytes?.(data.length);
       };

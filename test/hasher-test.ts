@@ -868,4 +868,37 @@ describe('Hasher', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('Handles read error and length mismatch in small-file fast path', async () => {
+    const origReadFile = fs.promises.readFile;
+
+    try {
+      // Read error on small file
+      fs.promises.readFile = (async () => {
+        throw new Error('Simulated small read error');
+      }) as unknown as typeof fs.promises.readFile;
+
+      await new Promise<void>((resolve) => {
+        const hasher = new Hasher(folder, ['heart.jpg']);
+        hasher.on('error', (err) => {
+          expect(err.message).to.equal('Simulated small read error');
+          resolve();
+        });
+      });
+
+      // Length mismatch on small file
+      fs.promises.readFile = (async () =>
+        Buffer.from('short')) as unknown as typeof fs.promises.readFile;
+
+      await new Promise<void>((resolve) => {
+        const hasher = new Hasher(folder, ['heart.jpg']);
+        hasher.on('error', (err) => {
+          expect(err.message).to.contain('Stream length mismatch');
+          resolve();
+        });
+      });
+    } finally {
+      fs.promises.readFile = origReadFile;
+    }
+  });
 });
