@@ -152,6 +152,30 @@ const streamEntryItem = (
   };
 };
 
+const expandDir = async (
+  dir: string,
+  statQueue: Queue<string, fs.Stats>,
+  relPath: string,
+  fullPath: string,
+  onStat: (filepath: string, isFile: boolean) => void,
+): Promise<ResolvedItem[]> => {
+  onStat(fullPath, false);
+  const entries = await fs.promises.readdir(fullPath, { withFileTypes: true });
+  entries.sort((a, b) => Number(a.name > b.name) - Number(a.name < b.name));
+  const children = await Promise.all(
+    entries.map((dirent) =>
+      walkPath(
+        dir,
+        statQueue,
+        path.join(relPath, dirent.name),
+        onStat,
+        dirent.isDirectory(),
+      ),
+    ),
+  );
+  return children.flat();
+};
+
 /**
  * Recursively walks a path in parallel. Directories are expanded in sorted order.
  */
@@ -160,8 +184,13 @@ const walkPath = async (
   statQueue: Queue<string, fs.Stats>,
   relPath: string,
   onStat: (filepath: string, isFile: boolean) => void,
+  knownDir = false,
 ): Promise<ResolvedItem[]> => {
   const fullPath = path.join(dir, relPath);
+  if (knownDir) {
+    return expandDir(dir, statQueue, relPath, fullPath, onStat);
+  }
+
   const stat = await statQueue.push(fullPath);
 
   if (stat.isFile()) {
@@ -175,18 +204,11 @@ const walkPath = async (
     ];
   }
 
-  onStat(fullPath, false);
-
   if (stat.isDirectory()) {
-    const names = (await fs.promises.readdir(fullPath)).sort();
-    const children = await Promise.all(
-      names.map((name) =>
-        walkPath(dir, statQueue, path.join(relPath, name), onStat),
-      ),
-    );
-    return children.flat();
+    return expandDir(dir, statQueue, relPath, fullPath, onStat);
   }
 
+  onStat(fullPath, false);
   return [];
 };
 

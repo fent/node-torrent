@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import stream from 'node:stream';
 import { expect } from 'chai';
@@ -811,5 +812,60 @@ describe('Hasher', () => {
       expect(endFired).to.be.false;
       done();
     }, 50);
+  });
+
+  it('Skips fs.stat on subdirectories discovered via readdir withFileTypes', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nt-dirent-'));
+    const subDir = path.join(tmpDir, 'sub');
+    fs.mkdirSync(subDir);
+    fs.writeFileSync(path.join(subDir, 'b.txt'), 'bbb');
+    fs.writeFileSync(path.join(subDir, 'a.txt'), 'aaa');
+
+    const origStat = fs.promises.stat;
+    const stattedPaths: string[] = [];
+    fs.promises.stat = (async (p: fs.PathLike) => {
+      stattedPaths.push(String(p));
+      return origStat(p);
+    }) as unknown as typeof fs.promises.stat;
+
+    try {
+      // Pure-path walk
+      await new Promise<void>((resolve, reject) => {
+        const hasher = new Hasher(tmpDir, ['.']);
+        hasher.on('error', reject);
+        hasher.on('end', () => {
+          expect(hasher.files.map((f) => f.path)).to.deep.equal([
+            ['sub', 'a.txt'],
+            ['sub', 'b.txt'],
+          ]);
+          resolve();
+        });
+      });
+      expect(stattedPaths.includes(subDir)).to.be.false;
+
+      // Mixed-list walk
+      stattedPaths.length = 0;
+      const pt = new stream.PassThrough();
+      pt.end(Buffer.from('ccc'));
+      await new Promise<void>((resolve, reject) => {
+        const hasher = new Hasher(tmpDir, [
+          '.',
+          { stream: pt, path: 'c.txt', length: 3 },
+        ]);
+        hasher.on('error', reject);
+        hasher.on('end', () => {
+          expect(hasher.files.map((f) => f.path)).to.deep.equal([
+            ['sub', 'a.txt'],
+            ['sub', 'b.txt'],
+            ['c.txt'],
+          ]);
+          resolve();
+        });
+      });
+      expect(stattedPaths.includes(subDir)).to.be.false;
+    } finally {
+      fs.promises.stat = origStat;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

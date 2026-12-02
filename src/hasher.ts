@@ -64,6 +64,7 @@ interface WalkNode {
   relPath: string;
   fullPath: string;
   done: boolean;
+  isDir?: boolean;
   entry?: FileEntry;
   children?: WalkNode[];
 }
@@ -296,31 +297,44 @@ export default class Hasher extends Stream {
     const statStack: WalkNode[] = Array.from(rootNodes).reverse();
     let runningStats = 0;
 
+    const expandDir = async (node: WalkNode): Promise<void> => {
+      this.emit(
+        'stat',
+        node.fullPath,
+        foundFiles,
+        statStack.length + runningStats - 1,
+      );
+      const entries = await fs.promises.readdir(node.fullPath, {
+        withFileTypes: true,
+      });
+      entries.sort((a, b) => Number(a.name > b.name) - Number(a.name < b.name));
+      node.children = entries.map((dirent) => {
+        const relPath = path.join(node.relPath, dirent.name);
+        return {
+          relPath,
+          fullPath: path.join(this.dir, relPath),
+          done: false,
+          isDir: dirent.isDirectory(),
+        };
+      });
+      node.done = true;
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        statStack.push(node.children[i]);
+      }
+      flushReadyPrefix();
+    };
+
     const processNode = async (node: WalkNode): Promise<void> => {
+      if (node.isDir) {
+        await expandDir(node);
+        return;
+      }
+
       const stat = await fs.promises.stat(node.fullPath);
       if (this.err || this.stopped) return;
 
       if (stat.isDirectory()) {
-        this.emit(
-          'stat',
-          node.fullPath,
-          foundFiles,
-          statStack.length + runningStats - 1,
-        );
-        const dirfiles = (await fs.promises.readdir(node.fullPath)).sort();
-        node.children = dirfiles.map((dirfile) => {
-          const relPath = path.join(node.relPath, dirfile);
-          return {
-            relPath,
-            fullPath: path.join(this.dir, relPath),
-            done: false,
-          };
-        });
-        node.done = true;
-        for (let i = node.children.length - 1; i >= 0; i--) {
-          statStack.push(node.children[i]);
-        }
-        flushReadyPrefix();
+        await expandDir(node);
       } else if (stat.isFile()) {
         foundFiles++;
         knownTotalSize += stat.size;
