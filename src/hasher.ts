@@ -100,6 +100,7 @@ export default class Hasher extends Stream {
   public lastPieceLength: number;
   public streamGroup: StreamSpeed;
   public unknownLengths: boolean;
+  private _baseDir: string;
 
   /**
    * Resolves the inputs and prepares the hasher.
@@ -120,6 +121,7 @@ export default class Hasher extends Stream {
 
     // Init arrays that will be used every time during hashing.
     this.dir = dir;
+    this._baseDir = path.resolve(dir);
     this.files = [];
     this.pieces = 0;
     this.ready = false;
@@ -542,9 +544,8 @@ export default class Hasher extends Stream {
       }
 
       let readSoFar = 0;
-      const baseDir = path.resolve(this.dir);
-      const file = path.resolve(baseDir, ...task.path);
-      const relative = path.relative(baseDir, file);
+      const file = path.resolve(this._baseDir, ...task.path);
+      const relative = path.relative(this._baseDir, file);
       if (
         relative.startsWith('..') ||
         path.isAbsolute(relative) ||
