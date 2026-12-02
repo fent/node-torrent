@@ -35,10 +35,17 @@ const MAX_FILES_OPENED = 250;
 const SMALL_FILE_THRESHOLD = 64 * 1024; // 64kb
 
 /**
- * Hashes a buffer.
+ * Hashes a buffer synchronously.
  */
 const sha1 = (buffer: Buffer): Buffer => {
   return crypto.createHash('sha1').update(buffer).digest();
+};
+
+/**
+ * Hashes a buffer asynchronously on the native crypto threadpool.
+ */
+const sha1Async = async (buffer: Buffer): Promise<Buffer> => {
+  return Buffer.from(await crypto.subtle.digest('SHA-1', buffer));
 };
 
 /**
@@ -102,6 +109,7 @@ export default class Hasher extends Stream {
   public streamGroup: StreamSpeed;
   public unknownLengths: boolean;
   private _baseDir: string;
+  private _pendingHashes: Array<Promise<void>> = [];
 
   /**
    * Resolves the inputs and prepares the hasher.
@@ -411,6 +419,8 @@ export default class Hasher extends Stream {
     // before final piece hashing and 'end' fire.
     await new Promise<void>((resolve) => process.nextTick(resolve));
     await filesqueue.drain();
+    await Promise.all(this._pendingHashes);
+    this._pendingHashes = [];
 
     if (this.err || this.stopped) {
       this.hashing = false;
@@ -422,7 +432,7 @@ export default class Hasher extends Stream {
       const lastIndex = this.pieces - 1;
       const lastPiece = pieces[lastIndex] as PieceBuffer;
       pieces[lastIndex] = null;
-      const buf = sha1(
+      const buf = await sha1Async(
         (lastPiece.buffer as Buffer).subarray(0, this.lastPieceLength),
       );
       const lastFile = path.join(
@@ -756,11 +766,14 @@ export default class Hasher extends Stream {
 
     void Promise.all(
       this.filetasks.map((filetask) => filesqueue.push(filetask)),
-    ).then(() => {
-      this.hashing = false;
-      if (this.err || this.stopped) return;
-      this.emit('end');
-    });
+    )
+      .then(() => Promise.all(this._pendingHashes))
+      .then(() => {
+        this._pendingHashes = [];
+        this.hashing = false;
+        if (this.err || this.stopped) return;
+        this.emit('end');
+      });
   }
 
   /**
@@ -942,6 +955,8 @@ export default class Hasher extends Stream {
     );
 
     await Promise.all(tasks.map((task) => filesqueue.push(task)));
+    await Promise.all(this._pendingHashes);
+    this._pendingHashes = [];
     if (this.err || this.stopped) {
       return { bytesWritten: 0, pieceIndex: 0 };
     }
@@ -985,8 +1000,11 @@ export default class Hasher extends Stream {
     // Check if piece buffer is full.
     if (piece.bytesWritten === piece.length) {
       pieces[index] = null;
-      const buf = sha1(piece.buffer);
-      this.emit('hash', index, buf, file, readSoFar, size);
+      this._pendingHashes.push(
+        sha1Async(piece.buffer).then((buf) => {
+          this.emit('hash', index, buf, file, readSoFar, size);
+        }),
+      );
     }
 
     return size;
