@@ -19,7 +19,7 @@ const parseArgs = (argv) => {
   const codspeed = argv.includes('--codspeed');
   const opts = {
     codspeed,
-    runs: 3,
+    runs: codspeed ? 3 : 7,
     maxFiles: 50,
     smallFiles: codspeed ? 500 : 3000,
     largeMb: codspeed ? 16 : 128,
