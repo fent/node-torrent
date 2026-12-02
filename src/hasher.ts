@@ -644,7 +644,8 @@ export default class Hasher extends Stream {
 
     return new Promise<void>((resolve) => {
       let readSoFar = 0;
-      const rs = task.stream || fs.createReadStream(file);
+      const highWaterMark = Math.min(this.pieceLength, 1024 * 1024);
+      const rs = task.stream || fs.createReadStream(file, { highWaterMark });
       this.streamGroup.add(rs);
 
       const finish = (err?: Error) => {
@@ -988,12 +989,25 @@ export default class Hasher extends Stream {
   ): number {
     const piece = pieces[index];
     if (!piece) return 0;
+
+    const size = Math.min(end - start, piece.length - offset);
+
+    // Zero-copy fast path when a single chunk covers the entire piece.
+    if (offset === 0 && size === piece.length) {
+      pieces[index] = null;
+      this._pendingHashes.push(
+        sha1Async(data.subarray(start, start + size)).then((buf) => {
+          this.emit('hash', index, buf, file, readSoFar, size);
+        }),
+      );
+      return size;
+    }
+
     if (piece.buffer === null) {
       piece.buffer = Buffer.allocUnsafe(piece.length);
     }
 
     // Write data to piece buffer and update bytes written.
-    const size = Math.min(end - start, piece.length - offset);
     piece.bytesWritten += size;
     data.copy(piece.buffer, offset, start, start + size);
 
