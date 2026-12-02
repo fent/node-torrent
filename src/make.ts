@@ -150,6 +150,7 @@ export function make(
   const pieces: Buffer[] = [];
   const pendingHashes = new Map<number, Buffer>();
   let nextPiece = 0;
+  let headerEmitted = false;
   const info = {} as TorrentInfo;
   let data: Buffer;
   let piecesLength: number;
@@ -279,9 +280,14 @@ export function make(
     const dict = Buffer.from(`6:pieces${piecesLength}:`);
     piecesPosition = data.indexOf(dict) + dict.length;
 
-    // Write first part of torrent to stream.
+    // Write first part of torrent to stream, plus any piece hashes already
+    // computed while statting was still in progress.
     process.nextTick(() => {
+      headerEmitted = true;
       hasher.emit('data', data.subarray(0, piecesPosition));
+      for (const piece of pieces) {
+        hasher.emit('data', piece);
+      }
     });
   });
 
@@ -311,7 +317,7 @@ export function make(
       const nextHash = pendingHashes.get(nextPiece) as Buffer;
       pendingHashes.delete(nextPiece++);
       pieces.push(nextHash);
-      if (!hasher.unknownLengths) {
+      if (headerEmitted) {
         hasher.emit('data', nextHash);
       }
     }

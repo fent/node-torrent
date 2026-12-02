@@ -60,6 +60,14 @@ export interface PieceBuffer {
   bytesWritten: number;
 }
 
+interface WalkNode {
+  relPath: string;
+  fullPath: string;
+  done: boolean;
+  entry?: FileEntry;
+  children?: WalkNode[];
+}
+
 export interface HasherOptions {
   maxFiles?: number;
   stopOnErr?: boolean;
@@ -174,32 +182,241 @@ export default class Hasher extends Stream {
   }
 
   /**
-   * Stats and expands paths, then plans the piece layout.
+   * Stats and expands paths in sorted DFS order, overlapping file hashing with
+   * discovery as soon as the leading sorted prefix finishes statting.
    */
   private async _loadPaths(paths: string[]): Promise<void> {
-    // Limit how many files are opened while walking the tree.
-    const statqueue = new Queue<string, fs.Stats>(
-      (filepath) => fs.promises.stat(filepath),
+    this.hashing = true;
+    this.stopped = false;
+    this.filetasks = [];
+    this.totalSize = 0;
+    this.pieces = 0;
+    this.lastPieceLength = 0;
+    this.streamGroup = new StreamSpeed();
+
+    const pieces: Array<PieceBuffer | null> = [];
+    let piece = 0;
+    let offset = 0;
+    let totalRead = 0;
+    let knownTotalSize = 0;
+    let lastPercent = 0;
+    let speed = 0;
+    let avg = 0;
+    let foundFiles = 0;
+
+    this.streamGroup.on('speed', (s: number, a: number) => {
+      speed = s;
+      avg = a;
+    });
+
+    const emitProgress = () => {
+      const percent = round((totalRead / knownTotalSize) * 100, 2);
+      if (lastPercent !== percent) {
+        this.emit('progress', percent, speed, avg);
+        lastPercent = percent;
+      }
+    };
+
+    const onBytes = (bytes: number) => {
+      totalRead += bytes;
+      emitProgress();
+    };
+
+    const filesqueue = new Queue<FileTask>(
+      (task) => this._hashParallelTask(task, pieces, onBytes),
       this.maxFiles,
     );
 
-    let err: unknown = null;
-    try {
-      await this._getFilesStats(statqueue, paths);
-    } catch (e) {
-      err = e;
-    }
+    const enqueueFile = (entry: FileEntry) => {
+      this.files.push(entry);
+      const task: FileTask = {
+        length: entry.length,
+        path: entry.path,
+        piece,
+        offset,
+      };
+      this.filetasks.push(task);
 
-    // Sort even on failure so partially collected files are deterministic.
-    this.files = Array.from(this.files).sort(sortByPath);
+      this.totalSize += entry.length;
+      piece = Math.floor(this.totalSize / this.pieceLength);
+      offset = this.totalSize - this.pieceLength * piece;
+
+      const pieceCount = Math.ceil(this.totalSize / this.pieceLength);
+      while (pieces.length < pieceCount) {
+        pieces.push({
+          buffer: null,
+          length: this.pieceLength,
+          bytesWritten: 0,
+        });
+      }
+      this.pieces = pieceCount;
+      this.lastPieceLength =
+        pieceCount === 0
+          ? 0
+          : this.totalSize - this.pieceLength * (pieceCount - 1);
+
+      void filesqueue.push(task);
+    };
+
+    const sortedPaths = Array.from(paths).sort((a, b) =>
+      sortByPath(
+        { path: util.splitPath(a), length: 0 },
+        { path: util.splitPath(b), length: 0 },
+      ),
+    );
+    const rootNodes: WalkNode[] = sortedPaths.map((relPath) => ({
+      relPath,
+      fullPath: path.join(this.dir, relPath),
+      done: false,
+    }));
+    const stack: Array<{ nodes: WalkNode[]; index: number }> = [
+      { nodes: rootNodes, index: 0 },
+    ];
+
+    const flushReadyPrefix = () => {
+      while (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        if (top.index >= top.nodes.length) {
+          stack.pop();
+          continue;
+        }
+        const node = top.nodes[top.index];
+        if (!node.done) break;
+        top.index++;
+        if (node.children) {
+          stack.push({ nodes: node.children, index: 0 });
+        } else if (node.entry) {
+          enqueueFile(node.entry);
+        }
+      }
+    };
+
+    // Walk in parallel LIFO (DFS) order so the earliest sorted files finish
+    // statting first and enter the hashing queue immediately.
+    const statStack: WalkNode[] = Array.from(rootNodes).reverse();
+    let runningStats = 0;
+
+    const processNode = async (node: WalkNode): Promise<void> => {
+      const stat = await fs.promises.stat(node.fullPath);
+      if (this.err || this.stopped) return;
+
+      if (stat.isDirectory()) {
+        this.emit(
+          'stat',
+          node.fullPath,
+          foundFiles,
+          statStack.length + runningStats - 1,
+        );
+        const dirfiles = (await fs.promises.readdir(node.fullPath)).sort();
+        node.children = dirfiles.map((dirfile) => {
+          const relPath = path.join(node.relPath, dirfile);
+          return {
+            relPath,
+            fullPath: path.join(this.dir, relPath),
+            done: false,
+          };
+        });
+        node.done = true;
+        for (let i = node.children.length - 1; i >= 0; i--) {
+          statStack.push(node.children[i]);
+        }
+        flushReadyPrefix();
+      } else if (stat.isFile()) {
+        foundFiles++;
+        knownTotalSize += stat.size;
+        if (totalRead > 0) emitProgress();
+        node.entry = {
+          length: stat.size,
+          path: util.splitPath(node.relPath),
+        };
+        node.done = true;
+        this.emit(
+          'stat',
+          node.fullPath,
+          foundFiles,
+          statStack.length + runningStats - 1,
+        );
+        flushReadyPrefix();
+      } else {
+        node.done = true;
+        this.emit(
+          'stat',
+          node.fullPath,
+          foundFiles,
+          statStack.length + runningStats - 1,
+        );
+        flushReadyPrefix();
+      }
+    };
+
+    let err: unknown = null;
+    await new Promise<void>((resolve) => {
+      const pump = () => {
+        if (err || this.err || this.stopped) {
+          if (runningStats === 0) resolve();
+          return;
+        }
+        while (runningStats < this.maxFiles && statStack.length > 0) {
+          const node = statStack.pop() as WalkNode;
+          runningStats++;
+          processNode(node).then(
+            () => {
+              runningStats--;
+              pump();
+            },
+            (e) => {
+              runningStats--;
+              err = e;
+              pump();
+            },
+          );
+        }
+        if (runningStats === 0) resolve();
+      };
+      pump();
+    });
 
     if (err) {
+      this.destroy();
       this.emit('error', err);
       return;
     }
 
-    this._CreateFileTasks();
-    this._readyAndStart(() => this._start());
+    if (this.err || this.stopped) {
+      this.hashing = false;
+      return;
+    }
+
+    this.ready = true;
+    this.emit('ready');
+
+    // Allow 'ready' listeners (such as make.ts) to flush any nextTick setup
+    // before final piece hashing and 'end' fire.
+    await new Promise<void>((resolve) => process.nextTick(resolve));
+    await filesqueue.drain();
+
+    if (this.err || this.stopped) {
+      this.hashing = false;
+      return;
+    }
+
+    // Hash the trailing partial piece, if totalSize does not divide evenly.
+    if (this.lastPieceLength > 0 && this.lastPieceLength < this.pieceLength) {
+      const lastIndex = this.pieces - 1;
+      const lastPiece = pieces[lastIndex] as PieceBuffer;
+      pieces[lastIndex] = null;
+      const buf = Buffer.from(
+        sha1((lastPiece.buffer as Buffer).subarray(0, this.lastPieceLength)),
+      );
+      const lastFile = path.join(
+        this.dir,
+        ...this.files[this.files.length - 1].path,
+      );
+      this.emit('hash', lastIndex, buf, lastFile, 0, this.lastPieceLength);
+    }
+
+    this.hashing = false;
+    this.emit('end');
   }
 
   /**
@@ -712,60 +929,8 @@ export default class Hasher extends Stream {
   }
 
   // ---------------------------------------------------------------------------
-  // Path statting and lifecycle
+  // Lifecycle
   // ---------------------------------------------------------------------------
-
-  /**
-   * Recursively traverses files to call fs.stat on them.
-   * Will add all files in folders if any are encountered.
-   */
-  async _getFilesStats(
-    statQueue: Queue<string, fs.Stats>,
-    list: string[],
-  ): Promise<void> {
-    await Promise.all(list.map((file) => this._getFileStat(statQueue, file)));
-  }
-
-  /**
-   * Stat is needed to know file size.
-   */
-  async _getFileStat(
-    statQueue: Queue<string, fs.Stats>,
-    file: string,
-  ): Promise<void> {
-    const filepath = path.join(this.dir, file);
-    const stat = await statQueue.push(filepath);
-
-    if (stat.isDirectory()) {
-      this.emit(
-        'stat',
-        filepath,
-        this.files.length,
-        statQueue.length() + statQueue.running(),
-      );
-      const dirfiles = await fs.promises.readdir(filepath);
-      const subfiles = dirfiles.map((dirfile) => path.join(file, dirfile));
-      await this._getFilesStats(statQueue, subfiles);
-    } else if (stat.isFile()) {
-      this.files.push({
-        length: stat.size,
-        path: util.splitPath(file),
-      });
-      this.emit(
-        'stat',
-        filepath,
-        this.files.length,
-        statQueue.length() + statQueue.running(),
-      );
-    } else {
-      this.emit(
-        'stat',
-        filepath,
-        this.files.length,
-        statQueue.length() + statQueue.running(),
-      );
-    }
-  }
 
   /**
    * Pauses all active read streams.

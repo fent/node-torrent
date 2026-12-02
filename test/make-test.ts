@@ -982,5 +982,35 @@ describe('Make', () => {
         done();
       });
     });
+
+    it('Streams a valid torrent when pieces hash before ready', (done) => {
+      const origStat = fs.promises.stat;
+      let releaseSlowStat: (() => void) | null = null;
+      fs.promises.stat = (async (p: fs.PathLike) => {
+        if (String(p).endsWith('heart.jpg')) {
+          await new Promise<void>((resolve) => {
+            releaseSlowStat = resolve;
+          });
+        }
+        return origStat(p);
+      }) as unknown as typeof fs.promises.stat;
+
+      const hasher = nt.make(tracker, folder, ['click.jpg', 'heart.jpg'], {
+        pieceLength: 14,
+      });
+      hasher.on('hash', () => {
+        if (releaseSlowStat) {
+          releaseSlowStat();
+          releaseSlowStat = null;
+        }
+      });
+
+      nt.read(hasher, (err, torrent) => {
+        fs.promises.stat = origStat;
+        expect(err).to.be.null;
+        expect(torrent?.metadata.info.files?.length).to.equal(2);
+        done();
+      });
+    });
   });
 });

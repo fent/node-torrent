@@ -114,25 +114,26 @@ describe('Hasher', () => {
   });
 
   it('Sorts paths of different lengths with same prefix', (done) => {
-    const hasher = new Hasher(folder, ['click.jpg']);
+    const origStat = fs.promises.stat;
+    const seen: string[] = [];
+    fs.promises.stat = (async (p: fs.PathLike) => {
+      seen.push(path.relative(folder, String(p)));
+      return {
+        isDirectory: () => false,
+        isFile: () => false,
+      };
+    }) as unknown as typeof fs.promises.stat;
 
-    // Mock _getFilesStats to inject paths of different lengths
-    hasher._getFilesStats = async () => {
-      hasher.files = [
-        { path: ['b'], length: 1 },
-        { path: ['sub', 'file.txt'], length: 10 },
-        { path: ['a'], length: 1 },
-        { path: ['sub'], length: 5 },
-      ];
-      throw new Error('stop');
-    };
+    const hasher = new Hasher(
+      folder,
+      ['b', 'sub/file.txt', 'a', 'sub'],
+      undefined,
+      { maxFiles: 1 },
+    );
 
-    hasher.on('error', (err) => {
-      expect(err.message).to.equal('stop');
-      expect(hasher.files[0].path).to.deep.equal(['a']);
-      expect(hasher.files[1].path).to.deep.equal(['b']);
-      expect(hasher.files[2].path).to.deep.equal(['sub']);
-      expect(hasher.files[3].path).to.deep.equal(['sub', 'file.txt']);
+    hasher.on('ready', () => {
+      fs.promises.stat = origStat;
+      expect(seen).to.deep.equal(['a', 'b', 'sub', 'sub/file.txt']);
       done();
     });
   });
@@ -749,5 +750,66 @@ describe('Hasher', () => {
       hasher.destroy();
       done();
     });
+  });
+
+  it('Starts hashing leading files before statting finishes', (done) => {
+    const origStat = fs.promises.stat;
+    let releaseSlowStat: (() => void) | null = null;
+    fs.promises.stat = (async (p: fs.PathLike) => {
+      const target = String(p);
+      if (target.endsWith('heart.jpg')) {
+        await new Promise<void>((resolve) => {
+          releaseSlowStat = resolve;
+        });
+      }
+      return origStat(p);
+    }) as unknown as typeof fs.promises.stat;
+
+    const hasher = new Hasher(folder, ['click.jpg', 'heart.jpg'], 16384);
+    let readyFired = false;
+    let openedBeforeReady = false;
+    let hashedBeforeReady = false;
+
+    hasher.on('open', () => {
+      if (!readyFired) openedBeforeReady = true;
+    });
+
+    hasher.on('hash', () => {
+      if (!readyFired) {
+        hashedBeforeReady = true;
+        if (releaseSlowStat) {
+          releaseSlowStat();
+          releaseSlowStat = null;
+        }
+      }
+    });
+
+    hasher.on('ready', () => {
+      readyFired = true;
+      expect(openedBeforeReady).to.be.true;
+      expect(hashedBeforeReady).to.be.true;
+    });
+
+    hasher.on('end', () => {
+      fs.promises.stat = origStat;
+      expect(hasher.files.length).to.equal(2);
+      done();
+    });
+  });
+
+  it('Stops cleanly if destroyed during statting', (done) => {
+    const hasher = new Hasher(folder, ['.'], undefined, { maxFiles: 1 });
+    let endFired = false;
+    hasher.on('stat', () => {
+      hasher.destroy();
+    });
+    hasher.on('end', () => {
+      endFired = true;
+    });
+    setTimeout(() => {
+      expect(hasher.stopped).to.be.true;
+      expect(endFired).to.be.false;
+      done();
+    }, 50);
   });
 });
