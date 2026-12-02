@@ -19,6 +19,7 @@
   "scripts": {
     "prepare": "tsc -p tsconfig.build.json",
     "build": "tsc -p tsconfig.build.json",
+    "bench": "node benchmark/bench.mjs",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "test": "nyc --extension .ts --reporter=lcov --reporter=text-summary npm run test:unit && npm run test:package",
@@ -31,11 +32,13 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.15",
+    "@codspeed/tinybench-plugin": "^6.1.1",
     "@types/mocha": "^10.0.10",
     "@types/node": "^20.19.43",
     "chai": "6.2.1",
     "mocha": "12.0.3",
     "nyc": "18.0.0",
+    "tinybench": "^6.2.5",
     "ts-node": "^10.9.2",
     "typescript": "^5.9.3"
   },
