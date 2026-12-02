@@ -60,6 +60,7 @@ export interface FileTask extends FileEntry {
   piece: number;
   offset: number;
   stream?: Readable;
+  filepath?: string;
 }
 
 export interface PieceBuffer {
@@ -73,6 +74,7 @@ interface WalkNode {
   fullPath: string;
   done: boolean;
   isDir?: boolean;
+  trusted?: boolean;
   entry?: FileEntry;
   children?: WalkNode[];
 }
@@ -239,13 +241,14 @@ export default class Hasher extends Stream {
       this.maxFiles,
     );
 
-    const enqueueFile = (entry: FileEntry) => {
+    const enqueueFile = (entry: FileEntry, filepath?: string) => {
       this.files.push(entry);
       const task: FileTask = {
         length: entry.length,
         path: entry.path,
         piece,
         offset,
+        filepath,
       };
       this.filetasks.push(task);
 
@@ -276,11 +279,23 @@ export default class Hasher extends Stream {
         { path: util.splitPath(b), length: 0 },
       ),
     );
-    const rootNodes: WalkNode[] = sortedPaths.map((relPath) => ({
-      relPath,
-      fullPath: path.join(this.dir, relPath),
-      done: false,
-    }));
+    const rootNodes: WalkNode[] = sortedPaths.map((relPath) => {
+      const fullPath = path.resolve(this._baseDir, relPath);
+      const relative = path.relative(this._baseDir, fullPath);
+      const safe =
+        !relative.startsWith('..') &&
+        !path.isAbsolute(relative) &&
+        (relPath === '.' ||
+          util
+            .splitPath(relPath)
+            .every((seg) => isValidPathSegment(Buffer.from(seg))));
+      return {
+        relPath,
+        fullPath,
+        done: false,
+        trusted: safe,
+      };
+    });
     const stack: Array<{ nodes: WalkNode[]; index: number }> = [
       { nodes: rootNodes, index: 0 },
     ];
@@ -298,7 +313,7 @@ export default class Hasher extends Stream {
         if (node.children) {
           stack.push({ nodes: node.children, index: 0 });
         } else if (node.entry) {
-          enqueueFile(node.entry);
+          enqueueFile(node.entry, node.trusted ? node.fullPath : undefined);
         }
       }
     };
@@ -323,9 +338,10 @@ export default class Hasher extends Stream {
         const relPath = path.join(node.relPath, dirent.name);
         return {
           relPath,
-          fullPath: path.join(this.dir, relPath),
+          fullPath: path.join(this._baseDir, relPath),
           done: false,
           isDir: dirent.isDirectory(),
+          trusted: node.trusted,
         };
       });
       node.done = true;
@@ -626,16 +642,21 @@ export default class Hasher extends Stream {
       return Promise.resolve();
     }
 
-    const file = path.resolve(this._baseDir, ...task.path);
-    const relative = path.relative(this._baseDir, file);
-    if (
-      relative.startsWith('..') ||
-      path.isAbsolute(relative) ||
-      !task.path.every((seg) => isValidPathSegment(Buffer.from(seg)))
-    ) {
-      if (!this.err)
-        this.emit('error', new Error(`Path traversal detected: ${file}`));
-      return Promise.resolve();
+    let file: string;
+    if (task.filepath) {
+      file = task.filepath;
+    } else {
+      file = path.resolve(this._baseDir, ...task.path);
+      const relative = path.relative(this._baseDir, file);
+      if (
+        relative.startsWith('..') ||
+        path.isAbsolute(relative) ||
+        !task.path.every((seg) => isValidPathSegment(Buffer.from(seg)))
+      ) {
+        if (!this.err)
+          this.emit('error', new Error(`Path traversal detected: ${file}`));
+        return Promise.resolve();
+      }
     }
 
     if (!task.stream && task.length <= SMALL_FILE_THRESHOLD) {

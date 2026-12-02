@@ -214,6 +214,16 @@ describe('Hasher', () => {
     });
   });
 
+  it('Emits error when directory input attempts path traversal', (done) => {
+    const hasher = new Hasher(folder, ['../torrents'], undefined, {
+      stopOnErr: true,
+    });
+    hasher.on('error', (err) => {
+      expect(err.message).to.contain('Path traversal detected');
+      done();
+    });
+  });
+
   it('Emits error when stream task path attempts path traversal', (done) => {
     const maliciousTask = [
       {
