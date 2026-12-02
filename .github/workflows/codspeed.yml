@@ -10,7 +10,7 @@ on:
 jobs:
   benchmarks:
     name: Run benchmarks
-    runs-on: codspeed-macro
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
@@ -32,4 +32,4 @@ jobs:
         uses: CodSpeedHQ/action@v5
         with:
           run: npm run bench -- --codspeed
-          mode: walltime
+          mode: simulation
