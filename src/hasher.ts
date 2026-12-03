@@ -110,6 +110,7 @@ export default class Hasher extends Stream {
   public lastPieceLength: number;
   public streamGroup: StreamSpeed;
   public unknownLengths: boolean;
+  public excludePath?: string;
   private _baseDir: string;
   private _pendingHashes: Array<Promise<void>> = [];
 
@@ -334,16 +335,18 @@ export default class Hasher extends Stream {
         withFileTypes: true,
       });
       entries.sort((a, b) => Number(a.name > b.name) - Number(a.name < b.name));
-      node.children = entries.map((dirent) => {
-        const relPath = path.join(node.relPath, dirent.name);
-        return {
-          relPath,
-          fullPath: path.join(node.fullPath, dirent.name),
-          done: false,
-          isDir: dirent.isDirectory(),
-          trusted: node.trusted,
-        };
-      });
+      node.children = entries
+        .map((dirent) => {
+          const relPath = path.join(node.relPath, dirent.name);
+          return {
+            relPath,
+            fullPath: path.join(node.fullPath, dirent.name),
+            done: false,
+            isDir: dirent.isDirectory(),
+            trusted: node.trusted,
+          };
+        })
+        .filter((child) => child.fullPath !== this.excludePath);
       node.done = true;
       for (let i = node.children.length - 1; i >= 0; i--) {
         statStack.push(node.children[i]);

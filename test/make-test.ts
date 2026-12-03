@@ -1012,5 +1012,18 @@ describe('Make', () => {
         done();
       });
     });
+
+    it('Excludes output file when makeWrite writes inside source directory', (done) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nt-self-out-'));
+      fs.writeFileSync(path.join(tmpDir, 'a.txt'), 'hello world');
+      const outPath = path.join(tmpDir, 'out.torrent.tmp');
+      nt.makeWrite(outPath, tracker, tmpDir, '.', (err, torrent) => {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        expect(err).to.be.null;
+        expect(torrent?.metadata.info.files).to.be.undefined;
+        expect(torrent?.metadata.info.length).to.equal(11);
+        done();
+      });
+    });
   });
 });

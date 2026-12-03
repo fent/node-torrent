@@ -343,6 +343,7 @@ export const makeWrite = (
   callback?: MakeCallback,
 ): Hasher => {
   const rs = make(announce, dir, files, options, callback);
+  rs.excludePath = path.resolve(output);
   const ws = fs.createWriteStream(output);
   // The write stream isn't returned, so surface its errors on the hasher.
   ws.on('error', (err: Error) => {
