@@ -5,6 +5,7 @@ Read, make, and hash check torrents with node.js!
 [![npm](https://img.shields.io/npm/v/nt)](https://www.npmjs.com/package/nt)
 [![Node.js CI](https://github.com/fent/node-torrent/actions/workflows/nodejs.yml/badge.svg)](https://github.com/fent/node-torrent/actions/workflows/nodejs.yml)
 [![codecov](https://codecov.io/gh/fent/node-torrent/branch/master/graph/badge.svg)](https://codecov.io/gh/fent/node-torrent)
+[![CodSpeed Badge](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/fent/node-torrent)
 
 # Usage
 
