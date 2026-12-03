@@ -338,7 +338,7 @@ export default class Hasher extends Stream {
         const relPath = path.join(node.relPath, dirent.name);
         return {
           relPath,
-          fullPath: path.join(this._baseDir, relPath),
+          fullPath: path.join(node.fullPath, dirent.name),
           done: false,
           isDir: dirent.isDirectory(),
           trusted: node.trusted,

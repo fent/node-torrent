@@ -224,6 +224,17 @@ describe('Hasher', () => {
     });
   });
 
+  it('Emits error when absolute directory input attempts path traversal', (done) => {
+    const absDir = path.resolve(folder, '../torrents');
+    const hasher = new Hasher(folder, [absDir], undefined, {
+      stopOnErr: true,
+    });
+    hasher.on('error', (err) => {
+      expect(err.message).to.contain('Path traversal detected');
+      done();
+    });
+  });
+
   it('Emits error when stream task path attempts path traversal', (done) => {
     const maliciousTask = [
       {
