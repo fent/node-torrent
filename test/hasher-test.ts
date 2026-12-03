@@ -922,4 +922,17 @@ describe('Hasher', () => {
       fs.promises.readFile = origReadFile;
     }
   });
+
+  it('Includes small files in progress speed reporting', (done) => {
+    const hasher = new Hasher(folder, ['heart.jpg']);
+    let maxSpeed = 0;
+    hasher.on('progress', (_percent: number, speed: number) => {
+      if (speed > maxSpeed) maxSpeed = speed;
+    });
+    hasher.on('end', () => {
+      expect(maxSpeed).to.be.greaterThan(0);
+      done();
+    });
+    hasher.on('error', done);
+  });
 });

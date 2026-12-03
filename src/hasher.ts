@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type Readable, Stream } from 'node:stream';
+import { PassThrough, type Readable, Stream } from 'node:stream';
 import StreamSpeed from 'streamspeed';
 
 import {
@@ -112,6 +112,7 @@ export default class Hasher extends Stream {
   public unknownLengths: boolean;
   public excludePath?: string;
   private _baseDir: string;
+  private _smallFileMeter: PassThrough = new PassThrough();
   private _pendingHashes: Array<Promise<void>> = [];
 
   /**
@@ -170,6 +171,12 @@ export default class Hasher extends Stream {
   // Setup
   // ---------------------------------------------------------------------------
 
+  private _initStreamGroup(): void {
+    this.streamGroup = new StreamSpeed();
+    this._smallFileMeter = new PassThrough();
+    this.streamGroup.add(this._smallFileMeter);
+  }
+
   /**
    * Reports an error on the next tick so callers can attach listeners.
    */
@@ -207,7 +214,7 @@ export default class Hasher extends Stream {
     this.totalSize = 0;
     this.pieces = 0;
     this.lastPieceLength = 0;
-    this.streamGroup = new StreamSpeed();
+    this._initStreamGroup();
 
     const pieces: Array<PieceBuffer | null> = [];
     let piece = 0;
@@ -628,6 +635,7 @@ export default class Hasher extends Stream {
       return;
     }
     if (data.length > 0) {
+      this._smallFileMeter.emit('data', data);
       this._writeChunk(pieces, task, 0, data, file);
       onBytes?.(data.length);
     }
@@ -765,7 +773,7 @@ export default class Hasher extends Stream {
     }
 
     let totalRead = 0;
-    this.streamGroup = new StreamSpeed();
+    this._initStreamGroup();
     let lastPercent = 0;
     let speed = 0;
     let avg = 0;
@@ -812,7 +820,7 @@ export default class Hasher extends Stream {
   async _startSequential(items: ResolvedItem[]): Promise<void> {
     this.hashing = true;
     this.stopped = false;
-    this.streamGroup = new StreamSpeed();
+    this._initStreamGroup();
     this.totalSize = 0;
 
     const pieceBuffer = Buffer.allocUnsafe(this.pieceLength);
