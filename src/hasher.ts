@@ -642,6 +642,54 @@ export default class Hasher extends Stream {
   }
 
   /**
+   * Consumes a readable stream with uniform StreamSpeed registration,
+   * listener cleanup, and guarded error handling.
+   */
+  private _consumeStream(
+    rs: Readable,
+    handlers: {
+      onOpen?: () => void;
+      onData: (data: Buffer, finish: (err?: Error) => void) => void;
+      onEnd: () => Error | undefined;
+    },
+  ): Promise<void> {
+    return new Promise<void>((resolve) => {
+      this.streamGroup.add(rs);
+
+      const finish = (err?: Error) => {
+        if (handlers.onOpen) rs.removeListener('open', handlers.onOpen);
+        rs.removeListener('data', onData);
+        rs.removeListener('error', onError);
+        rs.removeListener('end', onEnd);
+        if (err) {
+          // Keep a no-op listener so subsequent errors on the failed stream
+          // do not become uncaught exceptions.
+          rs.on('error', () => undefined);
+          if (!this.err) this.emit('error', err);
+        }
+        resolve();
+      };
+
+      const onData = (chunk: string | Buffer) => {
+        handlers.onData(chunk as Buffer, finish);
+      };
+
+      const onError = (err: Error) => {
+        finish(err);
+      };
+
+      const onEnd = () => {
+        finish(handlers.onEnd());
+      };
+
+      if (handlers.onOpen) rs.on('open', handlers.onOpen);
+      rs.on('data', onData);
+      rs.on('error', onError);
+      rs.on('end', onEnd);
+    });
+  }
+
+  /**
    * Hashes a single planned task into `pieces`.
    */
   private _hashParallelTask(
@@ -674,37 +722,20 @@ export default class Hasher extends Stream {
       return this._hashSmallFile(task, file, pieces, onBytes);
     }
 
-    return new Promise<void>((resolve) => {
-      let readSoFar = 0;
-      const highWaterMark = Math.min(this.pieceLength, 1024 * 1024);
-      const rs = task.stream || fs.createReadStream(file, { highWaterMark });
-      this.streamGroup.add(rs);
+    let readSoFar = 0;
+    const highWaterMark = Math.min(this.pieceLength, 1024 * 1024);
+    const rs = task.stream || fs.createReadStream(file, { highWaterMark });
 
-      const finish = (err?: Error) => {
-        rs.removeListener('open', onOpen);
-        rs.removeListener('data', onData);
-        rs.removeListener('error', onError);
-        rs.removeListener('end', onEnd);
-        if (err) {
-          // Keep a no-op listener so subsequent errors on the failed stream
-          // do not become uncaught exceptions.
-          rs.on('error', () => undefined);
-          if (!this.err) this.emit('error', err);
-        }
-        resolve();
-      };
-
-      const onOpen = () => {
+    return this._consumeStream(rs, {
+      onOpen: () => {
         this.emit('open', file);
-      };
-
-      const onData = (chunk: string | Buffer) => {
+      },
+      onData: (data, finish) => {
         if (this.err) {
           rs.destroy();
           finish();
           return;
         }
-        const data = chunk as Buffer;
         if (readSoFar + data.length > task.length) {
           rs.destroy();
           finish(
@@ -718,28 +749,15 @@ export default class Hasher extends Stream {
         this._writeChunk(pieces, task, readSoFar, data, file);
         readSoFar += data.length;
         onBytes?.(data.length);
-      };
-
-      const onError = (err: Error) => {
-        finish(err);
-      };
-
-      const onEnd = () => {
+      },
+      onEnd: () => {
         if (readSoFar !== task.length) {
-          finish(
-            new Error(
-              `Stream length mismatch for "${file}": expected ${task.length} bytes but received ${readSoFar}`,
-            ),
+          return new Error(
+            `Stream length mismatch for "${file}": expected ${task.length} bytes but received ${readSoFar}`,
           );
-          return;
         }
-        finish();
-      };
-
-      rs.on('open', onOpen);
-      rs.on('data', onData);
-      rs.on('error', onError);
-      rs.on('end', onEnd);
+        return undefined;
+      },
     });
   }
 
@@ -847,26 +865,13 @@ export default class Hasher extends Stream {
     for (const item of items.slice(startIndex)) {
       if (this.err || this.stopped) break;
 
-      await new Promise<void>((resolve) => {
-        let fileLength = 0;
-        const file = path.join(this.dir, ...item.path);
-        const rs =
-          'stream' in item ? item.stream : fs.createReadStream(item.filepath);
-        this.streamGroup.add(rs);
+      let fileLength = 0;
+      const file = path.join(this.dir, ...item.path);
+      const rs =
+        'stream' in item ? item.stream : fs.createReadStream(item.filepath);
 
-        const finish = (err?: Error) => {
-          rs.removeListener('data', onData);
-          rs.removeListener('error', onError);
-          rs.removeListener('end', onEnd);
-          if (err) {
-            rs.on('error', () => undefined);
-            if (!this.err) this.emit('error', err);
-          }
-          resolve();
-        };
-
-        const onData = (chunk: string | Buffer) => {
-          const data = chunk as Buffer;
+      await this._consumeStream(rs, {
+        onData: (data) => {
           fileLength += data.length;
           this.totalSize += data.length;
 
@@ -896,31 +901,19 @@ export default class Hasher extends Stream {
               bytesWritten = 0;
             }
           }
-        };
-
-        const onError = (err: Error) => {
-          finish(err);
-        };
-
-        const onEnd = () => {
+        },
+        onEnd: () => {
           if (item.length !== undefined && fileLength !== item.length) {
-            finish(
-              new Error(
-                `Stream length mismatch for "${file}": expected ${item.length} bytes but received ${fileLength}`,
-              ),
+            return new Error(
+              `Stream length mismatch for "${file}": expected ${item.length} bytes but received ${fileLength}`,
             );
-            return;
           }
           this.files.push({
             length: fileLength,
             path: item.path,
           });
-          finish();
-        };
-
-        rs.on('data', onData);
-        rs.on('error', onError);
-        rs.on('end', onEnd);
+          return undefined;
+        },
       });
     }
 
