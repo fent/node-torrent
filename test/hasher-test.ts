@@ -851,38 +851,28 @@ describe('Hasher', () => {
 
     try {
       // Pure-path walk
-      await new Promise<void>((resolve, reject) => {
-        const hasher = new Hasher(tmpDir, ['.']);
-        hasher.on('error', reject);
-        hasher.on('end', () => {
-          expect(hasher.files.map((f) => f.path)).to.deep.equal([
-            ['sub', 'a.txt'],
-            ['sub', 'b.txt'],
-          ]);
-          resolve();
-        });
-      });
+      const pureHasher = new Hasher(tmpDir, ['.']);
+      await pureHasher;
+      expect(pureHasher.files.map((f) => f.path)).to.deep.equal([
+        ['sub', 'a.txt'],
+        ['sub', 'b.txt'],
+      ]);
       expect(stattedPaths.includes(subDir)).to.be.false;
 
       // Mixed-list walk
       stattedPaths.length = 0;
       const pt = new stream.PassThrough();
       pt.end(Buffer.from('ccc'));
-      await new Promise<void>((resolve, reject) => {
-        const hasher = new Hasher(tmpDir, [
-          '.',
-          { stream: pt, path: 'c.txt', length: 3 },
-        ]);
-        hasher.on('error', reject);
-        hasher.on('end', () => {
-          expect(hasher.files.map((f) => f.path)).to.deep.equal([
-            ['sub', 'a.txt'],
-            ['sub', 'b.txt'],
-            ['c.txt'],
-          ]);
-          resolve();
-        });
-      });
+      const mixedHasher = new Hasher(tmpDir, [
+        '.',
+        { stream: pt, path: 'c.txt', length: 3 },
+      ]);
+      await mixedHasher;
+      expect(mixedHasher.files.map((f) => f.path)).to.deep.equal([
+        ['sub', 'a.txt'],
+        ['sub', 'b.txt'],
+        ['c.txt'],
+      ]);
       expect(stattedPaths.includes(subDir)).to.be.false;
     } finally {
       fs.promises.stat = origStat;
@@ -899,25 +889,19 @@ describe('Hasher', () => {
         throw new Error('Simulated small read error');
       }) as unknown as typeof fs.promises.readFile;
 
-      await new Promise<void>((resolve) => {
-        const hasher = new Hasher(folder, ['heart.jpg']);
-        hasher.on('error', (err) => {
-          expect(err.message).to.equal('Simulated small read error');
-          resolve();
-        });
-      });
+      const readErr = await new Hasher(folder, ['heart.jpg']).catch(
+        (e) => e as Error,
+      );
+      expect(readErr?.message).to.equal('Simulated small read error');
 
       // Length mismatch on small file
       fs.promises.readFile = (async () =>
         Buffer.from('short')) as unknown as typeof fs.promises.readFile;
 
-      await new Promise<void>((resolve) => {
-        const hasher = new Hasher(folder, ['heart.jpg']);
-        hasher.on('error', (err) => {
-          expect(err.message).to.contain('Stream length mismatch');
-          resolve();
-        });
-      });
+      const lenErr = await new Hasher(folder, ['heart.jpg']).catch(
+        (e) => e as Error,
+      );
+      expect(lenErr?.message).to.contain('Stream length mismatch');
     } finally {
       fs.promises.readFile = origReadFile;
     }

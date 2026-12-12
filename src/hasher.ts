@@ -92,7 +92,7 @@ export interface HasherOptions {
  * is unknown, any 2+ known-length prefix items are hashed in parallel before
  * switching to a sequential pass for the remaining items.
  */
-export default class Hasher extends Stream {
+export default class Hasher<T = void> extends Stream implements PromiseLike<T> {
   public pieceLength: number;
   public maxFiles: number;
   public stopOnErr: boolean;
@@ -114,6 +114,11 @@ export default class Hasher extends Stream {
   private _baseDir: string;
   private _smallFileMeter: PassThrough = new PassThrough();
   private _pendingHashes: Array<Promise<void>> = [];
+  private _promise: Promise<T> | null = null;
+  private _settled: { ok: true; value: T } | { ok: false; err: Error } | null =
+    null;
+  private _resolve?: (value: T) => void;
+  private _reject?: (err: Error) => void;
 
   /**
    * Resolves the inputs and prepares the hasher.
@@ -175,6 +180,61 @@ export default class Hasher extends Stream {
     this.streamGroup = new StreamSpeed();
     this._smallFileMeter = new PassThrough();
     this.streamGroup.add(this._smallFileMeter);
+  }
+
+  private _emitEnd(): void {
+    this.emit('end');
+    this._resolveResult(undefined as T);
+  }
+
+  /** @internal */
+  _resolveResult(value: T): void {
+    if (this._settled) return;
+    this._settled = { ok: true, value };
+    this._resolve?.(value);
+  }
+
+  /** @internal */
+  _rejectResult(err: Error): void {
+    if (this._settled) return;
+    this._settled = { ok: false, err };
+    this._reject?.(err);
+  }
+
+  private _getPromise(): Promise<T> {
+    if (!this._promise) {
+      this._promise = new Promise<T>((resolve, reject) => {
+        if (this._settled) {
+          if (this._settled.ok) resolve(this._settled.value);
+          else reject(this._settled.err);
+          return;
+        }
+        this._resolve = resolve;
+        this._reject = reject;
+        this.once('error', (err: Error) => {
+          this._rejectResult(err);
+        });
+      });
+    }
+    return this._promise;
+  }
+
+  // biome-ignore lint/suspicious/noThenProperty: Hasher intentionally implements PromiseLike<T>
+  then<TResult1 = T, TResult2 = never>(
+    onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+  ): Promise<TResult1 | TResult2> {
+    return this._getPromise().then(onfulfilled, onrejected);
+  }
+
+  catch<TResult = never>(
+    onrejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | null,
+  ): Promise<T | TResult> {
+    return this._getPromise().catch(onrejected);
+  }
+
+  finally(onfinally?: (() => void) | null): Promise<T> {
+    return this._getPromise().finally(onfinally);
   }
 
   /**
@@ -469,7 +529,7 @@ export default class Hasher extends Stream {
     }
 
     this.hashing = false;
-    this.emit('end');
+    this._emitEnd();
   }
 
   /**
@@ -823,7 +883,7 @@ export default class Hasher extends Stream {
         this._pendingHashes = [];
         this.hashing = false;
         if (this.err || this.stopped) return;
-        this.emit('end');
+        this._emitEnd();
       });
   }
 
@@ -936,7 +996,7 @@ export default class Hasher extends Stream {
       this.lastPieceLength = this.totalSize === 0 ? 0 : this.pieceLength;
     }
     this.pieces = pieceIndex;
-    this.emit('end');
+    this._emitEnd();
   }
 
   /**

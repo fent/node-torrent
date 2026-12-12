@@ -873,16 +873,13 @@ describe('Make', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     });
 
-    const makePieces = (
+    const makePieces = async (
       files: string[],
       options?: nt.MakeOptions,
-    ): Promise<Buffer> =>
-      new Promise((resolve, reject) => {
-        nt.read(nt.make(tracker, dir, files, options), (err, torrent) => {
-          if (err || !torrent) return reject(err ?? new Error('No torrent'));
-          resolve(torrent.metadata.info.pieces as Buffer);
-        });
-      });
+    ): Promise<Buffer> => {
+      const torrent = await nt.read(nt.make(tracker, dir, files, options));
+      return torrent.metadata.info.pieces as Buffer;
+    };
 
     it('Writes one piece when the size equals the default pieceLength', async () => {
       fs.writeFileSync(path.join(dir, 'exact.bin'), Buffer.alloc(262144, 1));
@@ -1024,6 +1021,60 @@ describe('Make', () => {
         expect(torrent?.metadata.info.length).to.equal(11);
         done();
       });
+    });
+  });
+
+  describe('Promises', () => {
+    it('Resolves to a Torrent when awaited and supports finally()', async () => {
+      const hasher = nt.make(tracker, folder, ['click.jpg']);
+      let finalized = false;
+      const torrent = await hasher.finally(() => {
+        finalized = true;
+      });
+      expect(finalized).to.be.true;
+      expect(torrent).to.be.an('object');
+      expect(await hasher).to.equal(torrent);
+    });
+
+    it('Rejects via catch() on error', async () => {
+      const errMsg = await nt
+        .make('not-a-url', folder, ['click.jpg'])
+        .catch((e) => (e as Error).message);
+      expect(errMsg).to.contain('Not a URL');
+    });
+
+    it('Resolves and rejects when awaited after already settling', async () => {
+      const resolved = nt.make(tracker, folder, ['click.jpg']);
+      await new Promise<void>((r) => {
+        resolved.on('end', () => r());
+      });
+      const torrent = await resolved;
+      expect(torrent.infoHash()).to.be.a('string');
+
+      const rejected = nt.make('not-a-url', folder, ['click.jpg']);
+      await new Promise<void>((r) => {
+        rejected.on('error', () => r());
+      });
+      let caught: Error | null = null;
+      try {
+        await rejected;
+      } catch (e) {
+        caught = e as Error;
+      }
+      expect(caught?.message).to.contain('Not a URL');
+    });
+
+    it('Supports awaiting hashCheck on success and error', async () => {
+      const torrent = await nt.make(tracker, folder, ['click.jpg']);
+      await torrent.hashCheck(folder);
+
+      let caught: Error | null = null;
+      try {
+        await torrent.hashCheck(path.join(folder, 'does-not-exist'));
+      } catch (e) {
+        caught = e as Error;
+      }
+      expect(caught).to.be.an('error');
     });
   });
 });

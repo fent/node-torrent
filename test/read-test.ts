@@ -93,9 +93,25 @@ describe('Read', () => {
     });
 
     describe('without callback', () => {
-      it('Returns stream', () => {
-        const rs = nt.read(file2);
-        expect(rs).to.be.an('object');
+      it('Returns a Promise resolving to a Torrent', async () => {
+        const torrent = await nt.read(file2);
+        expect(torrent).to.be.an('object');
+        expect(torrent.infoHash()).to.equal(
+          '2fff646b166f37f4fd131778123b25a01639e0b3',
+        );
+      });
+
+      it('Rejects on invalid data', async () => {
+        const rs = new stream.PassThrough();
+        const promise = nt.read(rs);
+        rs.end('not bencoded data!!!');
+        let caught: Error | null = null;
+        try {
+          await promise;
+        } catch (err) {
+          caught = err as Error;
+        }
+        expect(caught).to.be.an('error');
       });
     });
   });

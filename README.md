@@ -14,6 +14,11 @@ Read, make, and hash check torrents with node.js!
 ```javascript
 const nt = require('nt');
 
+// promise / async-await
+const torrent = await nt.read('path/to/file.torrent');
+console.log('Info hash:', torrent.infoHash());
+
+// callback style
 nt.read('path/to/file.torrent', (err, torrent) => {
   if (err) throw err;
   console.log('Info hash:', torrent.infoHash());
@@ -32,6 +37,10 @@ rs.pipe(fs.createWriteStream('mytorrent.torrent'));
 // from a stream, without a directory
 nt.make('http://myannounce.net/url', fs.createReadStream('video.mp4'))
   .pipe(fs.createWriteStream('video.torrent'));
+
+// promise / async-await
+const torrent = await nt.makeWrite('outputfile', 'http://announce.me', __dirname + '/files',
+  ['somefile.ext', 'another.one', 'inside/afolder.mkv', 'afolder']);
 
 // callback style
 nt.makeWrite('outputfile', 'http://announce.me', __dirname + '/files',
@@ -60,9 +69,9 @@ hasher.on('end', () => {
 
 # API
 
-### read(file, callback(Error, Torrent))
+### read(file, [validate], [callback(Error, Torrent)])
 
-Reads a local file, or a readable stream. Returns readable stream.
+Reads a local file, or a readable stream. Returns a `Promise<Torrent>` when no callback is provided, or the underlying readable stream when a callback is given. Pass `validate = false` to skip BitTorrent schema validation (defaults to `true`).
 
 An error can be returned if the torrent is formatted incorrectly. Does not check if the dictonaries are listed alphabetically. Refer to the [BitTorrent Specification](http://wiki.theory.org/BitTorrentSpecification) for more info on torrent metainfo.
 

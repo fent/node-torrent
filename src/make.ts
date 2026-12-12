@@ -54,18 +54,18 @@ export function make(
   files?: MakeFiles | MakeOptions | MakeCallback,
   options?: MakeOptions | MakeCallback,
   callback?: MakeCallback,
-): Hasher;
+): Hasher<Torrent>;
 export function make(
   announce: string,
   files: Exclude<MakeFiles, string>,
   options?: MakeOptions | MakeCallback,
   callback?: MakeCallback,
-): Hasher;
+): Hasher<Torrent>;
 export function make(
   announce: string,
   dirOrFiles: string | Exclude<MakeFiles, string>,
   ...rest: unknown[]
-): Hasher {
+): Hasher<Torrent> {
   let dir: string;
   let files: MakeFiles | MakeOptions | MakeCallback | undefined;
   let options: MakeOptions | MakeCallback | undefined;
@@ -130,13 +130,6 @@ export function make(
     }
   }
 
-  let called = false;
-  const done: MakeCallback = (err, torrent) => {
-    if (called) return;
-    called = true;
-    cb(err, torrent);
-  };
-
   const hashOptions: HasherOptions = {
     maxFiles: opts.maxFiles,
     stopOnErr: true,
@@ -146,7 +139,16 @@ export function make(
   const pieceLength = opts.pieceLength ? 1 << opts.pieceLength : 262144;
 
   // Start hashing files.
-  const hasher = new Hasher(dir, fileList, pieceLength, hashOptions);
+  const hasher = new Hasher<Torrent>(dir, fileList, pieceLength, hashOptions);
+
+  let called = false;
+  const done: MakeCallback = (err, torrent) => {
+    if (called) return;
+    called = true;
+    if (err) hasher._rejectResult(err);
+    else hasher._resolveResult(torrent as Torrent);
+    cb(err, torrent);
+  };
   const pieces: Buffer[] = [];
   const pendingHashes = new Map<number, Buffer>();
   let nextPiece = 0;
@@ -341,7 +343,7 @@ export const makeWrite = (
   files?: MakeFiles | MakeOptions | MakeCallback,
   options?: MakeOptions | MakeCallback,
   callback?: MakeCallback,
-): Hasher => {
+): Hasher<Torrent> => {
   const rs = make(announce, dir, files, options, callback);
   rs.excludePath = path.resolve(output);
   const ws = fs.createWriteStream(output);
