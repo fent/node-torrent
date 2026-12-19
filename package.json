@@ -28,7 +28,7 @@
   },
   "dependencies": {
     "bencode": "^2.0.3",
-    "streamspeed": "^2.0.6"
+    "streamspeed": "^2.1.1"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.15",
